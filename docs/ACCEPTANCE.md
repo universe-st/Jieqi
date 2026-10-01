@@ -683,8 +683,6 @@ JIEQI_VERSION_CODE=5 ./build-android-release.sh
 | 1.3.1 | 11 | `jieqi-1.3.1-release.apk` | 17,873,687 B | **定先后界面切对局 BGM**：DrawScene 从 menu 曲改 game 曲（定先后即视为对局开始；GameScene 同状态 no-op 无缝延续） |
 | 1.3.2 | 12 | `jieqi-1.3.2-release.apk` | 17,873,663 B | **全部合法着法都重复时按困毙判负**（用户 2026-09-14 拍板）：`computeResult` 的 `selectableMoves` 空分支由 `循环重复，判和`（winner=null）改为 `stalemate` 困毙判负（winner=对方）。旧串已从包内消失（grep `循环重复`=0） |
 
-已上传坚果云 `揭棋/`：`_v1`(1.2.1) `_v2`(1.2.2) `_v3`(1.2.3) `_v4`(1.2.4) `_v5`(1.3.0) `_v6`(1.3.2)。
-
 ---
 
 ## 11. 混斗玩法（2026-09-14，1.4.0）
@@ -773,7 +771,6 @@ JIEQI_VERSION_CODE=14 ./build-android-release.sh
 | badging | `com.jieqi.game`、versionName **1.4.1**、versionCode **14**、minSdk 24 / target 35 / compile 35、应用名 揭棋 |
 | 签名 | V2 通过，证书 SHA-256 `b0ec2bcd…89c9`（与 1.2.1–1.4.0 同一把密钥） |
 | 包内核对 | 串 `禁止循环追棋` / `禁止立即吃将` / `翻出敌方` 均在 bundle 中，旧串 `禁止全局同形` 已清除 |
-| 坚果云 | `揭棋/揭棋_20260914_v7.apk`，PROPFIND 远端 `getcontentlength` 17875627 == 本地字节数（HTTP 201） |
 
 下一版 versionCode 基线：**14**。
 
@@ -926,7 +923,6 @@ JIEQI_VERSION_CODE=15 ./build-android-release.sh
 | badging | `com.jieqi.game`、versionName **1.4.2**、versionCode **15**、minSdk 24 / target 35 / compile 35、应用名 揭棋 |
 | 签名 | V2 通过，证书 SHA-256 `b0ec2bcd…89c9`（与 1.2.1–1.4.1 同一把密钥） |
 | 包内核对 | `assets/www/assets/index-B2s3zFxq.js`（1,651,296 B）——与本次 `vite build` 的产物**同名**；该 bundle 已用 `pnpm preview`（`:4174`）在浏览器里逐条验过：真鼠标点「音量设置」打开对话框**没有框**，随后按 `Tab`（焦点到「音效」）**仍然没有框**。所以"不画焦点环"这条读数适用于上架的包本身，而不只是开发服务器 |
-| 坚果云 | **未上传**（本仓库没有上传脚本，历史版本是手工传的）；按序号下一个文件名应为 `揭棋_20260915_v8.apk` |
 
 下一版 versionCode 从 **16** 起（本次用了 15；上一节写的"基线 14"是笔误——基线应当是"已用过的最大值 + 1"）。
 
@@ -945,7 +941,6 @@ JIEQI_VERSION_CODE=16 ./build-android-release.sh
 | 字体 | 霞鹜文楷 WOFF2 cmap 已核：帥將馬車全在，无缺字 |
 | 门禁 | typecheck 0 错；`pnpm test` 97/97（5 处繁体断言更新：车九进五/马八进七/吃马/暗兵五进一×2） |
 | 包内核对 | `assets/www/assets/index-BgHkWSTE.js`：帥×2、將×2、馬×1、車×1；仅剩 2 处简体为界面文案（送将提示、抽子说明），非棋子字 |
-| 坚果云 | 已上传 `揭棋_20260915_v2.apk`（同日 v1 为 1.4.2） |
 
 下一版 versionCode 从 **17** 起。
 
@@ -977,7 +972,6 @@ JIEQI_VERSION_CODE=17 ./build-android-release.sh
 | 门禁 | typecheck 0 错；`pnpm test` **114/114**（新增 `test/vision.test.ts` 17 例：视野规则、迷雾照面、飞将吃将、迷雾 AI 候选与 3 局无卡死自对弈） |
 | 浏览器实测 | `pnpm dev` 真机驱动：迷雾局开局即 37–49 格迷雾、截图确认灰蓝迷雾覆盖黑方半场；迷雾中电脑首步状态=「电脑在迷雾中行棋…」且棋谱只显示玩家可见的着法（ply 2 → 1 行）；吃子提示的标记全部落在玩家可见格（0 泄漏）；悔棋回退到 ply 0 且迷雾同步；认输后迷雾全消（tiles 0）；标准玩法 0 迷雾格；玩法对话框含 `mode_fog` 且真鼠标点击后按迷雾模式开局；全程 `errors()` 为 0 |
 | 包内核对 | `assets/www/assets/index-Nm6rdqsu.js`：迷雾玩法×1、标准玩法 + 视野×1、电脑在迷雾中行棋×1、被迷雾覆盖×1、迷雾挡住将帅碰头×1、1.5.0×1 |
-| 坚果云 | 已上传 `揭棋_20260915_v3.apk`（17,878,599 B，PROPFIND `getcontentlength` 与本地字节数一致；同日 v1=1.4.2、v2=1.4.3） |
 
 下一版 versionCode 从 **18** 起。
 
@@ -996,7 +990,6 @@ JIEQI_VERSION_CODE=18 ./build-android-release.sh
 | 门禁 | typecheck 0 错；`pnpm test` **117/117**（新增 kingSeen 追踪不变量、敌王接管位置、占位不覆盖 3 例） |
 | 浏览器实测 | **未完成**：本轮 headless 浏览器环境持续退化（vite + 全新浏览器也卡在 boot 场景、CDP daemon 反复断连），无法复跑迷雾局截图；引擎侧由 117 例单测覆盖（含迷雾 3 局无卡死自对弈），UI 三处改动为代码审阅 + `vite build` 编译通过。真机/桌面浏览器复核待用户确认 |
 | 包内核对 | `assets/www/assets/index-vCZgLt7Z.js`：对方已落子（迷雾中，看不清具体走法）×1、kingSeen×16、迷雾玩法×1、1.5.1×1 |
-| 坚果云 | 已上传 `揭棋_20260915_v4.apk`（17,878,839 B，PROPFIND `getcontentlength` 与本地字节数一致） |
 
 下一版 versionCode 从 **19** 起。
 
@@ -1015,7 +1008,6 @@ JIEQI_VERSION_CODE=19 ./build-android-release.sh
 | 门禁 | typecheck 0 错；`pnpm test` **121/121**（新增 F4 一组 4 例：送将合法可落子、吃将即胜含「被吃」文案、将死局面在 fog 不判负、同局面标准模式仍判将死；迷雾 3 局无卡死自对弈仍绿） |
 | 浏览器实测 | headless 实机跑通：`startGame('fog')` 后 mode=True、雾格 **39**（玩家黑方，90−51 可见）；截图确认**半透明柔雾**覆盖黑方半场、雾下棋子不显示（唯二可见顶行子为规则上合法的 (1,0)/(7,0) 车）；AI 落子后状态栏=「对方已落子（迷雾中，看不清具体走法）」；连续 5+ 手无卡死；`errors()` 全程 0。CDP daemon 反复崩断（环境问题），对局未跑到终局，吃将终局由单测覆盖 |
 | 包内核对 | `assets/www/assets/index-*.js`：对方已落子×1、将帅被吃×1、迷雾×N、1.5.2×1 |
-| 坚果云 | 已上传 `揭棋_20260915_v5.apk`（17,878,971 B，PROPFIND `getcontentlength` 与本地字节数一致） |
 
 下一版 versionCode 从 **20** 起。
 
@@ -1034,7 +1026,6 @@ JIEQI_VERSION_CODE=20 ./build-android-release.sh
 | 门禁 | typecheck 0 错；`pnpm test` **121/121**（本轮纯 UI） |
 | 浏览器实测 | headless 实测：迷雾局 AI（黑）落子后截图确认——居中的蓝灰牌匾「对方已落子 / 迷雾中，看不清具体走法」+ 整屏淡蓝灰蒙层 + 状态栏同步；玩家先行着法无横幅；`errors()` 0 |
 | 包内核对 | `assets/www/assets/index-*.js`：对方已落子×1、迷雾中×1、1.5.3×1 |
-| 坚果云 | 已上传 `揭棋_20260915_v6.apk`（17,879,023 B，PROPFIND `getcontentlength` 与本地字节数一致） |
 
 下一版 versionCode 从 **21** 起。
 
@@ -1053,7 +1044,6 @@ JIEQI_VERSION_CODE=21 ./build-android-release.sh
 | 门禁 | typecheck 0 错；`pnpm test` **121/121**（纯渲染路径改动，规则未动） |
 | 浏览器实测 | headless：迷雾局开局（AI 红已先行 ply 1）截图确认雾区无棋子透出、仅规则可见格有子；玩家移炮后红方底线一枚棋子半透明渐显（中途截图命中渐显态）；CDP daemon 反复崩断，渐显完成态对比图未取到，由代码路径覆盖 |
 | 包内核对 | `assets/www/assets/index-*.js`：对方已落子×1、迷雾中×1、1.5.4×1 |
-| 坚果云 | 已上传 `揭棋_20260915_v7.apk`（17,879,063 B，**揭棋文件夹**，PROPFIND `getcontentlength` 与本地字节数一致） |
 
 下一版 versionCode 从 **22** 起。
 
@@ -1072,7 +1062,6 @@ JIEQI_VERSION_CODE=22 ./build-android-release.sh
 | 门禁 | typecheck 0 错；`pnpm test` **121/121** |
 | 浏览器实测 | headless 自对弈：第 7 手电脑红車（暗車一平二 · 翻出馬）走进玩家视野，滑行中途截图命中——紅車半透明、一边移动一边浮现；此前 5 手电脑雾内着法（落点仍雾）全程无棋子透出；`errors()` 0。自对弈偶见「对手的着法被禁止循环追棋拦下（内部错误）」——backdoor 自动走子路径的既有现象（UI 真人对局走不到：玩家侧 UI 先拦截、AI 侧 runAi 先 isSelectable 过滤），非本次改动引入，不影响真机对局 |
 | 包内核对 | `assets/www/assets/index-*.js`：对方已落子×1、1.5.5×1 |
-| 坚果云 | 已上传 `揭棋_20260915_v8.apk`（17,879,119 B，揭棋文件夹，PROPFIND `getcontentlength` 与本地字节数一致） |
 
 下一版 versionCode 从 **23** 起。
 
@@ -1091,7 +1080,6 @@ JIEQI_VERSION_CODE=23 ./build-android-release.sh
 | 门禁 | typecheck 0 错；`pnpm test` **121/121** |
 | 浏览器实测 | headless：① 迷雾中电脑落子静止后截图——**无金色落子方框**，棋盘正常；② 第 10 手电脑雾中吃子（状态=对方已落子、我方子数-1），吃子动画完成 +0.7s 截图命中吃子棋子**半透明渐显中**（1 秒显形窗口内）；CDP daemon 反复崩断，显形结束后的"重新隐入迷雾"态由代码路径保证（flashCapturer onComplete setVisible(false) + 末尾 reconcile） |
 | 包内核对 | `assets/www/assets/index-*.js`：对方已落子×1、迷雾中×1、1.5.6×1 |
-| 坚果云 | 已上传 `揭棋_20260915_v9.apk`（17,879,203 B，揭棋文件夹，PROPFIND `getcontentlength` 与本地字节数一致） |
 
 下一版 versionCode 从 **24** 起。
 
@@ -1110,7 +1098,6 @@ JIEQI_VERSION_CODE=24 ./build-android-release.sh
 | 门禁 | typecheck 0 错；`pnpm test` **129/129**（新增 8 例：canDuelFog 可见/阻挡/迷雾赌局、apply 胜/负 duel、undo、fogCandidates、仅剩将帅判和与王+兵不判和） |
 | 浏览器实测 | Playwright headless：①「？」按钮在菜单左边（x 907.9 < 942.4），点击弹「玩法介绍 · 迷雾玩法」弹窗（helpTitle/helpScroll/helpClose 均在）；② setPosition 构造胜局（红帥(4,9) 对 黑將(4,4) + 三红車照亮线）→ move 实走 → 视频帧 385 命中横幅「一骑讨！」+ 连线亮出，帧 390/395 红帥金光辉冲中腹，结算「黑方将帅被吃，红方胜」，棋谱「帅五进五」；③ 败局（红帥(4,9) 对 黑將(4,5) + 雾中黑車(4,6) 挡线）→ 横幅「一骑讨！」+ 连线亮出见黑車，结算「红方将帅被吃，黑方胜」；`errors()` 全程 0 |
 | 包内核对 | `assets/www/assets/index-8_ygynIa.js`：一骑讨×1、双方仅剩将帅×1、1.6.0×10；旧词「飞将吃将」残留 **0** |
-| 坚果云 | 已上传 `揭棋_20260915_v10.apk`（17,881,367 B，揭棋文件夹，PROPFIND `getcontentlength` 与本地字节数一致） |
 
 下一版 versionCode 从 **25** 起。
 
@@ -1129,7 +1116,6 @@ JIEQI_VERSION_CODE=25 ./build-android-release.sh
 | 门禁 | typecheck 0 错；`pnpm test` **134/134** |
 | 浏览器实测 | Playwright headless：`startGame()` 进棋盘后取 helpButton widget 矩形 = **25.6×25.6（正方形，32 设计px×0.8 缩放）**，底行按钮区截图——「？」为**深色圆盘 + 金棕描边 + 白色问号居中**（圆形底实锤），旁边 菜单 仍是纯文字、认输（红）新局（绿）仍是圆角矩形，形状不受影响；`errors()` 0 |
 | 包内核对 | `assets/www/assets/index-*.js`：`circleSkin`×3（CircleButton 代码已进包）、1.6.1×1、玩法介绍×2 |
-| 坚果云 | 已上传 `揭棋_20260916_v1.apk`（17,881,591 B，揭棋文件夹，PROPFIND `getcontentlength` 与本地字节数一致） |
 
 下一版 versionCode 从 **26** 起。
 
@@ -1144,10 +1130,9 @@ JIEQI_VERSION_CODE=26 ./build-android-release.sh
 | 产物 | `release/jieqi-1.7.0-release.apk`，**17,881,591 B**（与 1.6.1 同字节数：代码等价，仅版本名 1.6.1→1.7.0 同长替换） |
 | badging | `com.jieqi.game`、versionName **1.7.0**、versionCode **26**、minSdk 24 / target 35 / compile 35、应用名 揭棋 |
 | 签名 | V2 通过，证书 SHA-256 `b0ec2bcd…89c9`（同一把密钥） |
-| 改动 | **撤回 1.7.0 的迷雾半透明效果**（用户 2026-09-16 拍板：该效果把敌方视野本身暴露给玩家，泄露额外信息）。`git revert` 移除 `STEALTH_ALPHA`/`setStealth`/`dropIn targetAlpha` 与 DESIGN.md 该条规则，代码行为恢复 1.6.1；**版本号保留 1.7.0 / versionCode 26 不回退**（Android 拒绝装更低 code，若已装过含效果的 v2 仍可覆盖安装）。v2（含效果，17,881,707 B）已从坚果云撤下 |
+| 改动 | **撤回 1.7.0 的迷雾半透明效果**（用户 2026-09-16 拍板：该效果把敌方视野本身暴露给玩家，泄露额外信息）。`git revert` 移除 `STEALTH_ALPHA`/`setStealth`/`dropIn targetAlpha` 与 DESIGN.md 该条规则，代码行为恢复 1.6.1；**版本号保留 1.7.0 / versionCode 26 不回退**（Android 拒绝装更低 code，若已装过含效果的 v2 仍可覆盖安装） |
 | 门禁 | typecheck 0 错；`pnpm test` **134/134** |
 | 包内核对 | `assets/www/assets/index-*.js`：**`stealth` 相关引用 0**（效果彻底出包）、circleSkin×3（1.6.1 圆形？按钮保留）、1.7.0×1 |
-| 坚果云 | 已上传 `揭棋_20260916_v3.apk`（17,881,591 B，揭棋文件夹，PROPFIND `getcontentlength` 与本地字节数一致）；**`揭棋_20260916_v2.apk` 已删除** |
 
 下一版 versionCode 从 **27** 起。
 
@@ -1165,7 +1150,6 @@ JIEQI_VERSION_CODE=27 ./build-android-release.sh
 | 改动 | **修复 AI 把「送车吃暗子」当赚着**（用户 2026-09-16 报告：硬 AI 车吃暗马、落点贴脸暗车位，被暗车反吃）。根因不是搜索看不见反吃（R4 暗子按格位走，每个采样世界都生成且正确计价），而是**根节点 alpha-beta 上界混入 PIMC 平均**：`searchRoot` 对被截断的着法只返回上界（best−ROOT_SLACK），引擎当精确值平均，真值约 −700 的着法被虚报成 +54~+205，预算紧张时可能被选中。修复：`searchRoot` 返回 `{scores, bounds}`（`value <= alphaBefore - ROOT_SLACK` 判截断），引擎只累加非 bound 分；任何世界都无精确分的着法 = 每世界都比最优差 ≥120，垫底（−1,000,000），噪声/epsilon 只能在精确分着法里挑。commit `af15783` |
 | 门禁 | typecheck 0 错；`pnpm test` **136/136**（新增 `test/dark-recapture.test.ts` 2 例：6 种子断言送车评分 <50 且永不被选） |
 | 包内核对 | `assets/www/assets/index-*.js`：1.7.1×1，旧串 1.7.0 残留 **0** |
-| 坚果云 | 已上传 `揭棋_20260916_v4.apk`（17,881,655 B，揭棋文件夹，PROPFIND `getcontentlength` == 本地字节数，HTTP 201） |
 
 下一版 versionCode 从 **28** 起。
 
