@@ -27,11 +27,30 @@
  * so every world shares one root move list, and what differs is the price of turning a piece over:
  * in some worlds the piece walks over to the opponent as soon as it is revealed (rule M4).
  *
+ * ## Two-phase sampling (the 1.8 PIMC change)
+ *
+ * A single alpha-beta pass over *every* root move is cheap because most moves are cut quickly — but
+ * that is exactly the problem for an expectation: a move whose value swings wildly between worlds is
+ * cut in the worlds where it is bad and gets an exact score only in the worlds where it is good, so
+ * averaging the exact scores alone overstates it. The fix here is to separate the two jobs:
+ *
+ * 1. **Screening** — all root moves are searched shallowly over a handful of worlds just to decide
+ *    which moves are worth taking seriously (a ranking, nothing is ever chosen from it).
+ * 2. **Refinement** — the top `candidates` moves are then evaluated with **full-window exact** searches
+ *    over the remaining worlds, at the preset depth. Every refined candidate gets an exact score in
+ *    every refinement world, so its average is an unbiased estimate of the PIMC expectation; the
+ *    final choice is made from the refined set only.
+ *
+ * If the budget is too small to complete even one refinement world, the decision falls back to the
+ * screening averages — the 1.7.1 behaviour (exact root scores only; alpha-beta root bounds are never
+ * averaged as if exact). `candidates: 0` selects that old single-phase path outright.
+ *
  * ## Where the randomness comes from
  *
  * Three independent, all-small sources (PLAN §3.4): the sampling spread itself, uniform noise added to
  * each move's averaged score, and a rare epsilon-greedy pick from the near-best moves. Every one of
- * them is seeded, so an acceptance run can reproduce a game exactly.
+ * them is seeded, so an acceptance run can reproduce a game exactly. A forced mate is exempt from the
+ * noise and epsilon machinery: when the search has proved a mate, the shortest mate is played.
  */
 
 import type { Board } from '../core/board';
@@ -42,12 +61,12 @@ import type { JieqiGame } from '../core/rules';
 import { createRng, randomSeed, type Rng } from '../core/rng';
 import { SQUARES, type Color, type Identity, type Kind, type Move, other, sameMove } from '../core/types';
 import { foggedBoardFor, isSquareSeen, visibleSquares } from '../core/vision';
-import { Searcher } from './search';
+import { MATE, Searcher } from './search';
 
 export type Difficulty = 'easy' | 'normal' | 'hard';
 
 export interface DifficultyPreset {
-  /** How many consistent worlds to average over. More worlds = a better estimate of the expectation. */
+  /** How many worlds to average over in the **refinement** phase (the exact evaluation). */
   worlds: number;
   /** Search depth inside each world. */
   depth: number;
@@ -59,42 +78,67 @@ export interface DifficultyPreset {
   epsilon: number;
   /** How far behind the best a move may be, in centipawns, and still be "near-best". */
   slack: number;
+  /**
+   * How many root moves are refined with exact full-window searches (optional). 0 or omitted keeps
+   * the single-phase search of 1.7.1: every root move is searched in every world, bounds excluded.
+   */
+  candidates?: number;
+  /** Worlds used for the screening pass (optional; defaults to `worlds`). */
+  screenWorlds?: number;
+  /** Depth used for the screening pass (optional; defaults to `depth - 1`, at least 1). */
+  screenDepth?: number;
 }
 
 /**
  * The three levels differ in search effort *and* in how much wobble they are allowed. `normal` is the
  * intended opponent: a full search every move, with noise well under a tenth of a pawn so it
  * occasionally prefers a different-but-fine plan without ever playing a howler.
+ *
+ * Budgets are sized so the **node** budget binds first on a desktop (measured roughly 0.03 s for easy,
+ * 0.1 s for normal and 0.3–0.6 s for hard on an idle Mac; the time limits are the safety net for slow
+ * phones and busy CPUs), which keeps a fixed seed reproducible.
  */
 export const DIFFICULTY: Record<Difficulty, DifficultyPreset> = {
   easy: {
+    // Shallow on purpose: it can be beaten by looking one move further, but it no longer throws a
+    // piece away because of dice-roll noise (small slack, few refinement worlds).
     worlds: 6,
     depth: 2,
-    nodeBudget: 120_000,
-    timeLimitMs: 400,
-    noiseCp: 45,
-    epsilon: 0.15,
-    slack: 110,
+    nodeBudget: 55_000,
+    timeLimitMs: 350,
+    noiseCp: 24,
+    epsilon: 0.1,
+    slack: 60,
+    candidates: 5,
+    screenWorlds: 5,
+    screenDepth: 2,
   },
   normal: {
+    // Depth 3 with an exact refinement of the top eight candidates over ten worlds.
     worlds: 10,
     depth: 3,
-    nodeBudget: 300_000,
+    nodeBudget: 150_000,
     timeLimitMs: 700,
-    noiseCp: 12,
-    epsilon: 0.05,
-    slack: 55,
+    noiseCp: 6,
+    epsilon: 0.03,
+    slack: 35,
+    candidates: 8,
+    screenWorlds: 8,
+    screenDepth: 2,
   },
-  // Measured on a desktop: easy 25 ms, normal 372 ms, hard ~0.8 s per move. Hard is only comfortable
-  // because the world loop yields between samples — see `chooseMoveAsync`.
   hard: {
+    // Depth 4, screened at the same depth so a deep tactic is never filtered out by a shallow
+    // screening pass, then the top eight candidates are refined exactly over up to twelve worlds.
     worlds: 12,
     depth: 4,
-    nodeBudget: 300_000,
-    timeLimitMs: 900,
-    noiseCp: 4,
-    epsilon: 0.015,
-    slack: 30,
+    nodeBudget: 330_000,
+    timeLimitMs: 1200,
+    noiseCp: 2,
+    epsilon: 0.01,
+    slack: 20,
+    candidates: 8,
+    screenWorlds: 8,
+    screenDepth: 4,
   },
 };
 
@@ -127,6 +171,22 @@ export interface AiDecision {
   /** Which of the three randomness sources, if any, changed the answer. */
   reason: 'best' | 'noise' | 'epsilon';
 }
+
+/** A score this high (or low) is a proved mate, not an evaluation. */
+const MATE_SCORE_FLOOR = MATE - 1000;
+
+const PRESET_KEYS: (keyof DifficultyPreset)[] = [
+  'worlds',
+  'depth',
+  'nodeBudget',
+  'timeLimitMs',
+  'noiseCp',
+  'epsilon',
+  'slack',
+  'candidates',
+  'screenWorlds',
+  'screenDepth',
+];
 
 /**
  * Picks a move for the side to move.
@@ -161,7 +221,7 @@ export async function chooseMoveAsync(
   const iterator = searchWorlds(plan);
   let step = iterator.next();
   while (!step.done) {
-    onProgress?.(step.value, plan.settings.worlds);
+    onProgress?.(step.value, plan.totalWorlds);
     await nextFrame();
     step = iterator.next();
   }
@@ -178,16 +238,7 @@ function nextFrame(): Promise<void> {
 
 function stripUndefined(options: AiOptions): Partial<DifficultyPreset> {
   const out: Partial<DifficultyPreset> = {};
-  const keys: (keyof DifficultyPreset)[] = [
-    'worlds',
-    'depth',
-    'nodeBudget',
-    'timeLimitMs',
-    'noiseCp',
-    'epsilon',
-    'slack',
-  ];
-  for (const key of keys) {
+  for (const key of PRESET_KEYS) {
     const value = options[key];
     if (typeof value === 'number') out[key] = value;
   }
@@ -200,6 +251,8 @@ interface SearchPlan {
   moves: Move[];
   settings: DifficultyPreset;
   rng: Rng;
+  /** Total number of world samples the generator will walk through (for progress reporting). */
+  totalWorlds: number;
 }
 
 function prepare(game: JieqiGame, options: AiOptions): SearchPlan | null {
@@ -211,7 +264,19 @@ function prepare(game: JieqiGame, options: AiOptions): SearchPlan | null {
   // handled by the scene's retry loop, which walks the candidates until the real board accepts one.
   const moves = game.mode === 'fog' ? fogCandidates(game, color) : game.selectableMoves(color);
   if (moves.length === 0) return null;
-  return { game, color, moves, settings, rng: createRng(options.seed ?? randomSeed()) };
+  const twoPhase = (settings.candidates ?? 0) > 0;
+  const screenWorlds = twoPhase
+    ? Math.max(1, Math.min(Math.max(1, settings.worlds), Math.floor(settings.screenWorlds ?? settings.worlds)))
+    : 0;
+  const refineWorlds = twoPhase ? Math.max(0, Math.floor(settings.worlds)) : Math.max(0, Math.floor(settings.worlds));
+  return {
+    game,
+    color,
+    moves,
+    settings,
+    rng: createRng(options.seed ?? randomSeed()),
+    totalWorlds: screenWorlds + refineWorlds,
+  };
 }
 
 /**
@@ -235,46 +300,62 @@ function* searchWorlds(plan: SearchPlan): Generator<number, AiDecision, void> {
   });
   searcher.begin();
 
-  const totals = new Array<number>(moves.length).fill(0);
-  const counts = new Array<number>(moves.length).fill(0);
-  let order: number[] = moves.map((_, index) => index);
-  let worlds = 0;
-
-  for (let w = 0; w < settings.worlds; w++) {
-    // Re-derive a fresh, equally plausible world for every sample, from *this* player's point of
-    // view: the pool includes what the opponent has lost face down (still unknown) but excludes the
-    // face-down pieces this player has captured and turned over in their hand.
-    //
-    // 混斗 samples the same way over **one** pool of thirty identities: a 暗子's identity and its
-    // colour are both unknown, so a world decides whose piece it is as well as what it is. That is
-    // what puts the real cost of moving a 暗子 into the search's average — in some worlds it walks
-    // over to the enemy the moment it is turned over (rule M4).
-    //
-    // 迷雾 samples *positions* too: the enemy pieces the AI cannot see are placed on sampled fogged
-    // squares with sampled identities, so every world is a complete position with the full material
-    // accounted for, and the price of a move is averaged over where the hidden army might be.
-    let world: Board;
+  /**
+   * One fresh, equally plausible world for every sample, from *this* player's point of view: the pool
+   * includes what the opponent has lost face down (still unknown) but excludes the face-down pieces
+   * this player has captured and turned over in their hand.
+   *
+   * 混斗 samples the same way over **one** pool of thirty identities: a 暗子's identity and its
+   * colour are both unknown, so a world decides whose piece it is as well as what it is. That is
+   * what puts the real cost of moving a 暗子 into the search's average — in some worlds it walks
+   * over to the enemy the moment it is turned over (rule M4).
+   *
+   * 迷雾 samples *positions* too: the enemy pieces the AI cannot see are placed on sampled fogged
+   * squares with sampled identities, so every world is a complete position with the full material
+   * accounted for, and the price of a move is averaged over where the hidden army might be.
+   */
+  const nextWorld = (): Board => {
     if (fog) {
-      world = sampleFogWorld(fog, rng, scratch, scratchSquares);
-    } else {
-      world = working;
-      if (game.mode === 'mixed') {
-        sampleWorldMixed(world, game.mixedPoolFor(color), rng, mixedScratch);
-      } else {
-        sampleWorld(world, game.poolsFor(color), rng, scratch);
-      }
-      world.side = color;
-      world.rehash();
+      return sampleFogWorld(fog, rng, scratch, scratchSquares);
     }
+    if (game.mode === 'mixed') {
+      sampleWorldMixed(working, game.mixedPoolFor(color), rng, mixedScratch);
+    } else {
+      sampleWorld(working, game.poolsFor(color), rng, scratch);
+    }
+    working.side = color;
+    working.rehash();
+    return working;
+  };
 
+  const n = moves.length;
+  const legacy = (settings.candidates ?? 0) <= 0;
+  const screenWorlds = legacy
+    ? 0
+    : Math.max(1, Math.min(Math.max(1, settings.worlds), Math.floor(settings.screenWorlds ?? settings.worlds)));
+  const screenDepth = Math.max(1, Math.min(settings.depth, Math.floor(settings.screenDepth ?? Math.max(1, settings.depth - 1))));
+  const targetDepth = Math.max(1, settings.depth);
+
+  // Running screen averages: the screening pass always fills these in (legacy mode uses them as the
+  // final estimate; two-phase mode uses them only to pick the candidate set).
+  const totals = new Array<number>(n).fill(0);
+  const counts = new Array<number>(n).fill(0);
+  let screenOrder: number[] = moves.map((_, index) => index);
+  let screened = 0;
+  let screenDepthUsed = 0;
+
+  // --- Phase 1: screening (or the whole legacy search when `candidates` is 0). -------------------
+  const screenPasses = legacy ? Math.max(0, settings.worlds) : screenWorlds;
+  const passDepth = legacy ? targetDepth : screenDepth;
+  for (let w = 0; w < screenPasses; w++) {
+    const world = nextWorld();
     searcher.beginWorld();
-    const { scores, bounds } = searcher.scoreWorld(world, color, moves, order, settings.depth);
-
+    const { scores, bounds, depth, order } = searcher.scoreWorld(world, color, moves, screenOrder, passDepth);
     // A world cut short by the budget reports placeholder scores for its unsearched moves; folding
     // those into the average would drag good moves down. Keep a partial first world, drop later ones.
-    const usable = !searcher.aborted || worlds === 0;
+    const usable = !searcher.aborted || screened === 0;
     if (usable) {
-      for (let i = 0; i < moves.length; i++) {
+      for (let i = 0; i < n; i++) {
         // `bounds[i]` marks an alpha-beta upper bound, not an exact value: the move proved to be at
         // least ROOT_SLACK worse than the best found in this world, and the search stopped at the
         // cutoff. Averaging it like a real score would let a move that is worth roughly −700 (e.g. a
@@ -285,40 +366,119 @@ function* searchWorlds(plan: SearchPlan): Generator<number, AiDecision, void> {
         totals[i] = (totals[i] as number) + (scores[i] as number);
         counts[i] = (counts[i] as number) + 1;
       }
-      worlds += 1;
+      screened += 1;
+      screenDepthUsed = Math.max(screenDepthUsed, depth);
     }
     if (searcher.aborted) break;
-
-    order = rankByAverage(order, totals, counts);
-    yield worlds;
+    // Legacy mode ranked by running average across worlds (what makes root pruning pay off);
+    // screening mode uses the within-world best-first order to start the next world.
+    screenOrder = legacy ? rankByAverage(screenOrder, totals, counts) : order;
+    yield screened;
   }
 
-  const averages = moves.map((_, index) => {
+  const screenAverages = moves.map((_, index) => {
     const count = counts[index] as number;
     return count === 0 ? -1_000_000 : (totals[index] as number) / count;
   });
 
-  const ranked = moves.map((_, index) => ({ index, average: averages[index] as number }));
-  ranked.sort((a, b) => b.average - a.average);
+  // --- Phase 2: refinement of the top candidates with exact full-window searches. ---------------
+  const wanted = twoPhaseCount(settings, n);
+  const refined = new Array<number>(wanted).fill(0);
+  const refinedCounts = new Array<number>(wanted).fill(0);
+  let refinedWorlds = 0;
+  let refineDepthUsed = 0;
+  let refinedIdx: number[] = [];
+  let refinedAverages: number[] = [];
 
-  // Source 2: uniform noise on every move's average. Small enough that it reorders moves that were
-  // already close, and cannot promote a move that is genuinely worse.
-  const noisy = ranked.map((entry) => entry.average + (rng.next() * 2 - 1) * settings.noiseCp);
-  let chosen = 0;
-  for (let i = 1; i < noisy.length; i++) {
-    if ((noisy[i] as number) > (noisy[chosen] as number)) chosen = i;
+  if (!legacy && wanted > 0 && !searcher.aborted) {
+    // Candidate set from the screening averages: only moves that actually came back exact in at
+    // least one screening world can qualify (a bound-only move was worse than the cut in every
+    // world). If screening produced nothing usable, no refinement is attempted.
+    const pool = screenOrder.filter((index) => (counts[index] as number) > 0);
+    pool.sort((a, b) => (screenAverages[b] as number) - (screenAverages[a] as number));
+    refinedIdx = pool.slice(0, wanted);
+    const candidateMoves = refinedIdx.map((index) => moves[index] as Move);
+    let candidateOrder = candidateMoves.map((_, index) => index);
+    const refineWorlds = Math.max(0, settings.worlds);
+    for (let w = 0; w < refineWorlds; w++) {
+      if (searcher.aborted) break;
+      const world = nextWorld();
+      searcher.beginWorld();
+      const result = searcher.scoreCandidates(world, color, candidateMoves, candidateOrder, targetDepth);
+      // Only complete refinement worlds count: every candidate must have an exact score in every
+      // averaged world, or the average would mix depths and candidates.
+      if (searcher.aborted || result.depth < targetDepth) break;
+      for (let k = 0; k < candidateMoves.length; k++) {
+        if (result.bounds[k]) continue;
+        refined[k] = (refined[k] as number) + (result.scores[k] as number);
+        refinedCounts[k] = (refinedCounts[k] as number) + 1;
+      }
+      refinedWorlds += 1;
+      refineDepthUsed = result.depth;
+      candidateOrder = rankByAverage(candidateOrder, refined, refinedCounts);
+      yield screened + refinedWorlds;
+    }
+    refinedAverages = candidateMoves.map((_, k) => {
+      const count = refinedCounts[k] as number;
+      return count === 0 ? -1_000_000 : (refined[k] as number) / count;
+    });
   }
-  let reason: AiDecision['reason'] = chosen === 0 ? 'best' : 'noise';
 
-  // Source 3: rarely, and only among moves that are within `slack` of the best, play something else.
-  const best = ranked[0] as { index: number; average: number };
-  if (rng.next() < settings.epsilon) {
-    const near = ranked.filter((entry) => best.average - entry.average <= settings.slack);
+  // --- Final ranking -----------------------------------------------------------------------------
+  // Two-phase with at least one complete refinement world: the refined candidates are the only
+  // moves eligible for selection, ranked by their unbiased full-depth averages. Every other root
+  // move follows — its displayed average is capped at the worst refined candidate's average, so the
+  // list stays "best first" and a shallow screening score can never outrank a candidate that was
+  // actually refined (or look like the best move to the UI's hint).
+  const useRefined = refinedWorlds > 0 && refinedIdx.length > 0;
+  let ranked: { index: number; average: number }[];
+  let eligible: number[];
+  if (useRefined) {
+    const refined = refinedIdx
+      .map((moveIndex, k) => ({ index: moveIndex, average: refinedAverages[k] as number }))
+      .sort((a, b) => b.average - a.average);
+    let floor = refined[0]?.average ?? 0;
+    for (const entry of refined) if (entry.average < floor) floor = entry.average;
+    const taken = new Set(refinedIdx);
+    const rest = moves
+      .map((_, index) => ({ index, average: screenAverages[index] as number }))
+      .filter((entry) => !taken.has(entry.index))
+      .map((entry) => ({ index: entry.index, average: entry.average > floor ? floor : entry.average }))
+      .sort((a, b) => b.average - a.average);
+    ranked = refined.concat(rest);
+    eligible = refined.map((_, position) => position);
+  } else {
+    ranked = moves
+      .map((_, index) => ({ index, average: screenAverages[index] as number }))
+      .sort((a, b) => b.average - a.average);
+    eligible = ranked.map((_, position) => position);
+  }
+
+  // Source 2: uniform noise on every eligible move's average. Small enough that it reorders moves
+  // that were already close, and cannot promote a move that is genuinely worse.
+  const noisy = ranked.map((entry) => entry.average + (rng.next() * 2 - 1) * settings.noiseCp);
+  let chosen = eligible[0] ?? 0;
+  for (const position of eligible) {
+    if ((noisy[position] as number) > (noisy[chosen] as number)) chosen = position;
+  }
+  let reason: AiDecision['reason'] = chosen === (eligible[0] ?? 0) ? 'best' : 'noise';
+
+  const best = ranked[eligible[0] ?? 0] as { index: number; average: number };
+  // A forced mate is not a matter of taste: play the shortest mate, immune to noise and epsilon.
+  if (best.average > MATE_SCORE_FLOOR) {
+    chosen = eligible[0] ?? 0;
+    reason = 'best';
+  } else if (rng.next() < settings.epsilon) {
+    // Source 3: rarely, and only among moves that are within `slack` of the best, play something else.
+    const near: number[] = [];
+    for (const position of eligible) {
+      const entry = ranked[position] as { index: number; average: number };
+      if (best.average - entry.average <= settings.slack) near.push(position);
+    }
     if (near.length > 1) {
-      const pick = near[rng.int(near.length)] as { index: number; average: number };
-      const position = ranked.indexOf(pick);
-      if (position !== chosen) {
-        chosen = position;
+      const pick = near[rng.int(near.length)] as number;
+      if (pick !== chosen) {
+        chosen = pick;
         reason = 'epsilon';
       }
     }
@@ -326,14 +486,16 @@ function* searchWorlds(plan: SearchPlan): Generator<number, AiDecision, void> {
 
   const selected = ranked[chosen] as { index: number; average: number };
   const move = moves[selected.index] as Move;
+  const finalWorlds = useRefined ? refinedWorlds : screened;
+  const finalDepth = useRefined ? Math.max(refineDepthUsed, screenDepthUsed) : screenDepthUsed;
 
   return {
     move,
     notation: toChineseNotation(game.board, move),
     score: selected.average,
     nodes: searcher.nodes,
-    worlds,
-    depth: searcher.depthReached,
+    worlds: finalWorlds,
+    depth: finalDepth,
     elapsedMs: Date.now() - startedAt,
     candidates: ranked.map((entry, position) => ({
       move: moves[entry.index] as Move,
@@ -343,6 +505,13 @@ function* searchWorlds(plan: SearchPlan): Generator<number, AiDecision, void> {
     })),
     reason,
   };
+}
+
+/** Number of root candidates to refine, clamped to the move count. */
+function twoPhaseCount(settings: DifficultyPreset, moveCount: number): number {
+  const raw = settings.candidates ?? 0;
+  if (!(raw > 0)) return 0;
+  return Math.max(0, Math.min(moveCount, Math.floor(raw)));
 }
 
 /** One enemy piece the AI cannot see: it exists (or is suspected to) but its square is unknown. */

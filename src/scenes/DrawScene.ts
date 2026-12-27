@@ -18,9 +18,12 @@ import type { Widget } from '@phaser-mvvm/phaser';
 import { Column, Spacer, Stack, Text, render } from '@phaser-mvvm/widgets/compose';
 
 import { audioDirector, type AudioDirector } from '../audio/AudioDirector';
+import { haptics } from '../audio/haptics';
 import { drawVerdict, planSpin, type SpinPlan } from '../core/spin';
-import type { Color, GameMode } from '../core/types';
+import { MODE_NAME, type Color, type GameMode } from '../core/types';
+import { installNativeBridge } from '../platform/native';
 import { drawCurtain } from '../ui/backdrop';
+import { withTimeout } from '../ui/fx';
 import { C, DESIGN_HEIGHT, DESIGN_WIDTH, TITLE_STACK } from '../ui/palette';
 import { applyRenderScale } from '../ui/render-scale';
 import { SPIN_DIAMETER, SpinningPiece } from '../ui/SpinningPiece';
@@ -48,6 +51,12 @@ export class DrawScene extends Phaser.Scene {
   private readonly subtitle = ref('正在定先后…');
   /** Guards the hand-over, so a late timer cannot start the board twice. */
   private handedOver = false;
+  /** False from SHUTDOWN onwards: pending waits are released and `run()` bails at its next check. */
+  private alive = false;
+  /** Waiters to release on SHUTDOWN, so a scene torn down mid-spin cannot leave `run()` pending. */
+  private readonly waiters: Array<() => void> = [];
+  /** Cleanup for the native lifecycle bridge installed in `create()`. */
+  private detachBridge: (() => void) | null = null;
 
   /**
    * 标准 or 混斗, handed over by the menu and passed straight on to the board.
@@ -80,7 +89,9 @@ export class DrawScene extends Phaser.Scene {
     this.audio.setBgm('game');
     this.audio.start(this);
     this.cameras.main.setBackgroundColor(C.backdrop);
-    drawCurtain(this, { focusY: 0.46, focusRadius: DESIGN_WIDTH * 2.4 });
+    // The moon gate frames the piece: the slot centre sits at ~30% of the canvas height (title +
+    // mode line + half of the SPIN_DIAMETER + 60 slot), so focusY 0.30 puts the window on the piece.
+    drawCurtain(this, { focusY: 0.3, focusRadius: DESIGN_WIDTH * 2.4 });
 
     // The one random decision in this scene.
     this.plan = planSpin();
@@ -92,6 +103,7 @@ export class DrawScene extends Phaser.Scene {
     this.headline.value = '';
     this.subtitle.value = '正在定先后…';
 
+    this.alive = true;
     this.piece = new SpinningPiece(this, DESIGN_WIDTH / 2, DESIGN_HEIGHT * 0.46, {
       diameter: SPIN_DIAMETER,
       facing: 'red',
@@ -102,10 +114,32 @@ export class DrawScene extends Phaser.Scene {
     this.events.on(Phaser.Scenes.Events.POST_UPDATE, this.alignPiece, this);
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
       this.events.off(Phaser.Scenes.Events.POST_UPDATE, this.alignPiece, this);
+      this.alive = false;
+      this.releaseWaiters();
+      this.detachBridge?.();
+      this.detachBridge = null;
+    });
+
+    // 定先后 is an uninterrupted 4-second ceremony: back is consumed rather than cancelling the draw
+    // halfway (the player leaves through 菜单 after the board opens). Pause/resume pause the mixer.
+    this.detachBridge?.();
+    this.detachBridge = installNativeBridge({
+      onBack: () => true,
+      onPause: () => this.audio.pause(),
+      onResume: () => this.audio.resume(),
     });
 
     this.cameras.main.fadeIn(320, 0, 0, 0);
     void this.run();
+  }
+
+  private releaseWaiters(): void {
+    for (const fn of this.waiters.splice(0)) fn();
+  }
+
+  /** True while this scene is still the live, active draw. */
+  private live(): boolean {
+    return this.alive && this.sys.isActive();
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -140,6 +174,12 @@ export class DrawScene extends Phaser.Scene {
             style: { fontFamily: TITLE_STACK },
           });
           Text('抽子定先后 · 红先黑后', { size: 'sm', tone: 'muted', align: 'center' });
+          Text(() => `本局玩法 · ${MODE_NAME[this.mode]}`, {
+            size: 'xs',
+            tone: 'muted',
+            align: 'center',
+            name: 'drawMode',
+          });
 
           this.pieceSlot = Spacer({ width: 'fill', height: SPIN_DIAMETER + 60, name: 'pieceSlot' });
           // The two flexible gaps are weighted 1:2 rather than split evenly, which lifts the verdict up
@@ -196,16 +236,22 @@ export class DrawScene extends Phaser.Scene {
       duration: 420,
       ease: 'Back.easeOut',
     });
+    if (!this.live()) return;
     await this.wait(120);
+    if (!this.live()) return;
 
     this.audio.play('spin');
-    await this.piece.spinTo(this.plan);
+    // Timed as a safety net: if the scene is torn down mid-spin the piece's tween is killed and its
+    // promise would otherwise never settle.
+    await withTimeout(this.piece.spinTo(this.plan), 7000);
+    if (!this.live()) return;
 
     this.audio.play('land');
     this.piece.land();
     this.reveal(this.plan.face);
 
     await this.wait(VERDICT_HOLD_MS);
+    if (!this.live()) return;
     this.handOver(this.plan.face);
   }
 
@@ -216,15 +262,17 @@ export class DrawScene extends Phaser.Scene {
     this.headline.value = verdict.title;
     this.subtitle.value = verdict.detail;
     this.audio.play('omen');
+    haptics.pulse('light');
     // Wait for the chime's attack before the board starts arriving, so the two do not overlap.
     this.time.delayedCall(60, () => this.cameras.main.flash(240, 40, 28, 16));
   }
 
   private handOver(face: Color): void {
-    if (this.handedOver) return;
+    if (this.handedOver || !this.live()) return;
     this.handedOver = true;
     this.cameras.main.fadeOut(320, 0, 0, 0);
     this.cameras.main.once(Phaser.Cameras.Scene2D.Events.FADE_OUT_COMPLETE, () => {
+      if (!this.live()) return;
       // The board opens with whoever drew 红; the scene plays the AI's first move if that is not you.
       this.scene.start('game', { player: face, mode: this.mode });
     });
@@ -232,13 +280,27 @@ export class DrawScene extends Phaser.Scene {
 
   private tween(config: Phaser.Types.Tweens.TweenBuilderConfig): Promise<void> {
     return new Promise((resolve) => {
-      this.tweens.add({ ...config, onComplete: () => resolve() });
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      this.waiters.push(finish);
+      this.tweens.add({ ...config, onComplete: finish });
     });
   }
 
   private wait(ms: number): Promise<void> {
     return new Promise((resolve) => {
-      this.time.delayedCall(ms, resolve);
+      let done = false;
+      const finish = (): void => {
+        if (done) return;
+        done = true;
+        resolve();
+      };
+      this.waiters.push(finish);
+      this.time.delayedCall(ms, finish);
     });
   }
 

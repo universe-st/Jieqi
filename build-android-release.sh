@@ -34,7 +34,14 @@ KEY_ALIAS="${JIEQI_KEY_ALIAS:-jieqi}"
 STOREPASS="${JIEQI_KEYSTORE_PASSWORD:?JIEQI_KEYSTORE_PASSWORD must be set}"
 KEYPASS="${JIEQI_KEY_PASSWORD:-$STOREPASS}"
 VERSION_NAME="${JIEQI_VERSION_NAME:-$(node -p "require('./package.json').version" 2>/dev/null || echo 1.0.0)}"
-VERSION_CODE="${JIEQI_VERSION_CODE:-1}"
+# Keep the Android version code next to the version it belongs to. Override with JIEQI_VERSION_CODE
+# when rebuilding a historical release; never silently fall back to 1 (Android would refuse to
+# install it over an existing build and the published build number would regress).
+VERSION_CODE="${JIEQI_VERSION_CODE:-$(node -p "const p=require('./package.json'); const n=Number(p.androidVersionCode); Number.isInteger(n) && n>0 ? n : ''" 2>/dev/null || true)}"
+if [[ ! "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: androidVersionCode is missing/invalid in package.json (set it or JIEQI_VERSION_CODE)." >&2
+  exit 1
+fi
 OUT_DIR="$ROOT/release"
 
 SKIP_WEB=0
@@ -77,7 +84,9 @@ CORDOVA="$ROOT/node_modules/.bin/cordova"
 # ---------------------------------------------------------------------------------------------
 if [[ "$SKIP_WEB" -eq 0 ]]; then
   step "Installing dependencies"
-  pnpm install --frozen-lockfile=false
+  # Frozen on purpose: a re-resolving install can rewrite optional platform bindings and leave
+  # Vite/Vitest without their native binary (or dirty the lockfile in a release build).
+  pnpm install --frozen-lockfile
   step "Building the web bundle"
   pnpm run build
 else
@@ -144,6 +153,10 @@ cat > "$CORDOVA_DIR/config.xml" <<XML
     <platform name="android">
         <preference name="android-minSdkVersion" value="24" />
         <preference name="android-targetSdkVersion" value="35" />
+        <!-- Haptic feedback (navigator.vibrate). A normal install-time permission, so it needs no runtime prompt. -->
+        <config-file target="AndroidManifest.xml" parent="/*" xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.VIBRATE" />
+        </config-file>
         <!--
           Two icons per density. \`src\` is the composed tile used by Android 7 and older; the
           \`background\`/\`foreground\` pair feeds the adaptive icon Android 8+ masks into whatever shape
@@ -190,11 +203,10 @@ step "Ensuring the release keystore"
 "$ROOT/scripts/gen-keystore.sh" "$KEYSTORE"
 
 # Android refuses an APK whose versionCode is *lower* than the installed build
-# (INSTALL_FAILED_VERSION_DOWNGRADE), and nothing here can read what is on the phone, so the code is
-# only ever what the caller passed in — which means the default 1 is right exactly once. Say so rather
-# than shipping a downgrade that looks like a successful build.
+# (INSTALL_FAILED_VERSION_DOWNGRADE). The default comes from package.json → androidVersionCode, so
+# bump that with every release; JIEQI_VERSION_CODE exists for rebuilding an older version.
 if [[ -z "${JIEQI_VERSION_CODE:-}" ]]; then
-  echo "  note: versionCode is the default 1 — pass JIEQI_VERSION_CODE=<n> to replace an installed build"
+  echo "  note: versionCode from package.json androidVersionCode (override with JIEQI_VERSION_CODE=<n>)"
 fi
 echo "  versionName  = $VERSION_NAME"
 echo "  versionCode  = $VERSION_CODE"

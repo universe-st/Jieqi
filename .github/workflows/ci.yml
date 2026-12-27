@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# One run per ref: a new push cancels an in-flight run of the same branch/PR.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Typecheck, unit tests & web build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # The pnpm version is pinned by package.json → "packageManager": "pnpm@10.34.5".
+      # Do not also pass `version:` here: pnpm/action-setup rejects two conflicting versions.
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Unit tests (test/_scratch excluded by vitest.config.ts)
+        run: pnpm test
+
+      - name: Web build
+        run: pnpm run build
+
+  ui-smoke:
+    name: UI smoke (desktop + 3 mobile viewports)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: check
+    env:
+      JIEQI_UI_OUT: ${{ github.workspace }}/ui-smoke-out
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      # playwright-core never downloads a browser, so use the runner's system Chrome when present and
+      # fall back to Chrome for Testing (stable) if a future runner image stops shipping one.
+      - name: Locate or install Google Chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHROME=""
+          for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
+            if command -v "$candidate" >/dev/null 2>&1; then
+              CHROME="$(command -v "$candidate")"
+              break
+            fi
+          done
+          if [ -z "$CHROME" ]; then
+            echo "No Chrome/Chromium on PATH — installing Chrome for Testing (stable)..."
+            npx --yes @puppeteer/browsers install "chrome@stable" --path "$RUNNER_TEMP/chrome"
+            CHROME="$(find "$RUNNER_TEMP/chrome" -type f \( -name chrome -o -name google-chrome \) -perm -u+x | head -n 1 || true)"
+          fi
+          if [ -z "$CHROME" ] || [ ! -x "$CHROME" ]; then
+            echo "::error::Could not locate or install a Chrome/Chromium binary"
+            exit 1
+          fi
+          echo "Using Chrome: $CHROME"
+          "$CHROME" --version || true
+          echo "CHROME_PATH=$CHROME" >> "$GITHUB_ENV"
+
+      # The script starts its own Vite dev server on a free port, runs the four viewports with
+      # playwright-core, saves screenshots under JIEQI_UI_OUT and exits non-zero on any failure.
+      - name: Run UI smoke
+        run: pnpm test:ui
+
+      - name: Upload UI smoke screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-smoke-screenshots
+          path: ui-smoke-out
+          retention-days: 7
+          if-no-files-found: warn

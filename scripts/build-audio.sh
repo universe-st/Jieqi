@@ -33,6 +33,11 @@ command -v ffmpeg >/dev/null || { echo "error: ffmpeg is required (brew install 
 # The sound design. One line per cue; the middle column is the filename inside the GameBurp library.
 #
 # Note: `name|cue|source`
+#
+# Each `name` is both `<name>.mp3` under public/audio/sfx/ and the `SFX_FILES` entry in
+# src/audio/AudioDirector.ts, which loads it under the public key `sfx-<name>` for `SFX.<name>`. The
+# per-cue gain / detune defaults live beside that table in `SFX_PROFILES`; a new cue needs an entry in
+# both places plus the committed MP3. The current set is the complete 14-key `SFX` contract.
 # ---------------------------------------------------------------------------------------------
 CUES=(
   "ui-click|button press                       |IMPACTS - HITS - (50)/IMPACT Button Press Click 01.wav"

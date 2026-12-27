@@ -1153,4 +1153,72 @@ JIEQI_VERSION_CODE=27 ./build-android-release.sh
 
 下一版 versionCode 从 **28** 起。
 
+## 15. 1.8.0 — 产品化大版本（2026-12-27）
 
+> 计划与工作流拆分见 [PRODUCT_1.8_PLAN.md](PRODUCT_1.8_PLAN.md)。五个子代理并行实现后由主代理集成、
+> 补测与发布；本节是最终工作树（而非某个中间快照）的读数。
+
+### 15.1 规则、AI 与质量门禁
+
+| 项 | 读数 |
+| ---- | -- |
+| 类型检查 | `pnpm run typecheck` 通过（0 错） |
+| 单元测试 | `pnpm test` — **10 文件 / 174 测试全过**（rules 36、AI 9 + 21 新增、mixed 27、vision 32、tray 10、stats 21、spin 10、danger 6、dark-recapture 2）；`test/_scratch/**` 已从默认收集排除 |
+| Web 构建 | `pnpm run build` 通过：`dist/assets/index-STGEqKkH.js` 1,735.92 kB / gzip 470.26 kB；`dist/index.html` 3.53 kB |
+| 浏览器冒烟 | `pnpm test:ui`（生产 preview，4 视口真实鼠标流程）：**4/4 PASS** — desktop 1280×900 51.7s、360×640 50.3s、390×844 51.3s、450×900 50.4s；所有视口 backdoor / console / page errors 均为 **0**。此轮在 `index.html` 加入 Cordova 条件加载器之前执行；该修改不改 JS bundle（同为 `index-STGEqKkH.js`），加入后另跑 `--quick` 桌面 40.3s 复验 PASS、errors 0 |
+| 主代理终验 | `/tmp/jieqi-ui/final-review.mjs`：首次引导 → 关闭 → 音量弹窗触感开关（默认 true → false → true）→ 空战绩 → 三玩法切卡 → 开始 → 定先后 → 标准棋盘 → 提示箭头（`形势评估 +153`，非胜率）→ 真实走子 + AI 应手 → 认输 → 结算（`phase=result, modalOpen=true, settled=true`）→ 复盘（`phase=review, reviewing=true, settled=true`）→ 查看结算 → 返回菜单（`tutorialOpen=false`）；360×640 / 390×844 迷雾 `fogTiles=39/40`、无页面溢出；`errors=[]`、控制台 0 日志 |
+| 新增交互覆盖 | 触感开关 `hapticsToggle` 持久化到 `jieqi.haptics.v1`；战绩 `jieqi.stats.v1` 仅存公开字段、单局只记一次、可二次确认清空；结算前完整播完终局翻开动画（`await BoardView.revealHidden`） |
+| 隐私补强 | 迷雾进行中托盘改用 `visibleTrayEvents`：未看见的 AI 吃子不产生筹码也不改变吃子计数（新增 1 条托盘回归测试）；终局揭晓后才展示全量记录 |
+
+**AI 1.8 基准（子代理在并行改动期实测，样本有限，仅作相对参考）**
+
+| 项 | 读数 |
+| ---- | -- |
+| 决策质量（10 固定局面 ×3 seed，相对 depth 4 / 8 世界全精确均值） | hard 平均 loss 34.5 cp、>400cp 0/30；同评估/搜索的单阶段旧路径 hard 平均 loss 150.6 cp、>400cp 3/30、精确命中 33%→终版 63% |
+| 自对弈（固定 seed，≤140 手，`--free-time` 节点预算） | hard vs normal 4 局 **4 胜 0 负**（63 / 50 / 129 / 52 手，均将死）；normal vs easy 6 局 2 胜 0 负 4 未完成（两胜均为普通执红，简单执红 3 局未取胜） |
+| 默认时限单步（3 中局 ×2 seed） | easy 平均 28ms / 最大 58ms；normal 平均 172ms / 最大 273ms；hard 平均 734ms / 最大 1146ms（节点预算 330k，时限 1.2s） |
+| 难度档 | easy 2 层 / 6 世界 / 55k 节点；normal 3 层 / 10 世界 / 150k；hard 4 层 / 12 世界 / 330k；两阶段细化 candidates 5/8/8；`scripts/selfplay.ts` 可复现 |
+
+### 15.2 集成过程中修掉的问题
+
+- **根上界 / 终局时序**：结算面板原先在 `revealHidden` 翻开波完成前打开，`resultState().settled` 在面板刚出现时为 false；改为等待翻开 Promise 完成后再开面板，主代理实测结算打开即 `settled=true`，且玩家能看见全部暗子翻开。
+- **迷雾托盘泄露**：1.7 的托盘按全部 `moveEvents` 生成，AI 在雾里吃子会让筹码数与吃子计数凭空变化；1.8 起按 `visiblePlies` 过滤（非迷雾/混斗/终局公开时不过滤），纯函数测试覆盖缺失可见记录时的 fail-closed。
+- **Cordova 桥未加载（模拟器实测发现）**：`dist/index.html` 原本没有任何 `cordova.js` 引用，导致真实 APK 中 `backbutton` / `pause` / `resume` 与 `navigator.app.exitApp` 全不存在，首次模拟器按键直接回到桌面。现在 `index.html` 仅在 WebView UA / `file:` 下同步加载 `cordova.js`，Web 端不发起 404 请求；重新出包后实测返回键进入「退出对局」确认、再按关闭弹窗、焦点保持 `MainActivity`。
+- **Cordova `<config-file>` 的 XML 命名空间**：`VIBRATE` 权限片段会原样进入 `res/xml/config.xml`，必须给该元素声明 `xmlns:android="http://schemas.android.com/apk/res/android"`，否则 `mergeReleaseResources` 报 `AttributePrefixUnbound`；修正后 `aapt dump permissions` 确认 `android.permission.VIBRATE` 进包。
+- **依赖与构建脚本**：`pnpm add playwright-core` 曾在 pnpm 10.34.5 上剪掉 `@rolldown/binding-darwin-arm64` / `lightningcss-freebsd-x64` 平台可选条目；锁文件已恢复为「仅新增 10 行」，`pnpm install --frozen-lockfile` 通过。构建脚本改用 `--frozen-lockfile`，并读取 `package.json.androidVersionCode`（不再默认 1），避免覆盖安装时 versionCode 回退。
+- **仓库卫生**：移除误提交的 `scripts/__pycache__/build-icons.cpython-314.pyc`，`.gitignore` 补 `__pycache__/`、`*.pyc`、`.dsh-meow/`，更新 README 与三张 1.8 截图。
+
+### 15.3 签名 APK（1.8.0 / versionCode 28）
+
+```
+pnpm run build
+./build-android-release.sh --skip-web
+./scripts/verify-release.sh release/jieqi-1.8.0-release.apk --expect-version 1.8.0 --expect-code 28
+```
+
+| 读数 | 值 |
+| ---- | -- |
+| 产物 | `release/jieqi-1.8.0-release.apk`，**18,024,179 B（17.19 MB）** |
+| SHA-256 | `c8d029e0f7be38d4b3422e8b681ba47b8fe6b162187c8b2e821238420f9681b7` |
+| badging | `com.jieqi.game`、versionName **1.8.0**、versionCode **28**、minSdk 24 / target 35、应用名 揭棋、启动 Activity `com.jieqi.game.MainActivity` |
+| 签名 | V2 通过，1 个签名者，证书 SHA-256 `b0ec2bcd45f35795709a390e248c2931a40304552a654c4b91cb3a89ba1089c9`（同一把密钥） |
+| 权限 | `android.permission.INTERNET`、`android.permission.VIBRATE`（`aapt dump permissions`；模拟器 `dumpsys package` 显示 granted=true） |
+| 包内核对 | `assets/www` 23 项；`index.html`（3,530 B）含条件 `cordova.js` 加载器；`cordova.js` 63,747 B；`assets/index-STGEqKkH.js` 1,735,921 B；版本串 1.8.0 与核心文案「揭棋/标准/混斗/迷雾」全部命中；`verify-release.sh` **PASS** |
+
+### 15.4 Android 模拟器实测（API 36 / 1080×2400 / headless）
+
+AVD `pmvvm_api36`（android-36 google_apis arm64-v8a，端口 emulator-5554）：
+
+| 步骤 | 结果 |
+| ---- | -- |
+| 安装 | `adb install -r release/jieqi-1.8.0-release.apk` → Success |
+| 冷启动 | `am start -W` → Status ok / TotalTime 4898 ms（首次），WebView 加载 `https://localhost/index.html` |
+| 首次引导 | 1080×2400 截图中「三步上手」完整显示（三步卡片 + 三玩法说明 + 关闭 / 开始对局），无裁切/溢出 |
+| 开局 | 点「开始对局」真实 adb tap → 定先后 → 棋盘就绪（红方先行，44 个合法着法） |
+| 真实落子 | 点选己方暗兵 → 显示可走绿点与选中金环；点合法落点 → 暗兵翻为红馬并滑到落位，AI 应手「黑暗炮二進七 · 翻出馬 · 吃暗子」，棋谱与托盘更新 |
+| 硬件返回键（修复后） | 重新安装含 Cordova loader 的最终包并 force-stop 后冷启动：GameScene 按返回键 → 出现「退出对局 / 当前对局将结束，回到开始界面 / 取消 / 确定」，`mCurrentFocus` 仍为 `com.jieqi.game.MainActivity`（未退回桌面）；再按一次返回 → 弹窗关闭、回到棋盘，焦点仍在 App；logcat 出现 `WARNING: Back Button Default Behavior will be overridden. The backbutton event will be fired!` |
+| 日志 | 应用 `chromium CONSOLE` 无 JS error / uncaught / FATAL；仅有 Cordova 查找未使用的 `www/cordova_plugins.js` 的原生 W 日志与系统/GMS 的 SSL 日志（非应用 JS 错误） |
+
+**边界**：模拟器为软件 GPU / API 36，不代表真机帧率与触感强度；本轮未在实体手机上安装。宿主机网络对 Java 访问 Maven Central/Google Maven 的 TLS 握手不稳定，本次 Gradle 构建临时通过本机 `~/.gradle/init.d/jieqi-mirror.gradle` 指向阿里云镜像完成（该文件在仓库外，不属于提交内容）。
+
+下一版 versionCode 从 **29** 起。

@@ -62,6 +62,13 @@ export class GameViewModel {
   readonly hint = ref('');
   /** True while an animation or a search is in flight; the buttons and the board go dead. */
   readonly busy = ref(false);
+  /**
+   * True while the player is looking at the finished board with the result panel closed (复盘查看).
+   *
+   * The HUD swaps the undo/hint/resign group for the 「查看结算」 button in this state; the scene keeps
+   * the board locked, so nothing here can start a new search or replay a sound.
+   */
+  readonly reviewing = ref(false);
 
   readonly difficultyLabel = computed(() => DIFFICULTY_LABEL[this.difficulty.value]);
   readonly modeLabel = computed(() => MODE_NAME[this.mode.value]);
@@ -104,12 +111,25 @@ export class GameViewModel {
     () => !this.busy.value && this.turn.value === this.player.value && !this.finished.value,
   );
   readonly isPlayersTurn = computed(() => this.turn.value === this.player.value);
+  /** 1-based ply number of the latest visible move — the move log highlights that row. */
+  readonly latestPly = computed(() => this.moves.value.at(-1)?.index ?? 0);
+  /**
+   * The headline of the turn banner: whose turn it is in plain player language, or that the computer
+   * is thinking. Deliberately separate from {@link thinkingText}, which carries the percentage.
+   */
+  readonly turnHeadline = computed(() => {
+    if (this.thinking.value) return '电脑思考中';
+    if (this.finished.value) return '对局结束';
+    return this.turn.value === this.player.value ? '轮到你落子' : '等待电脑行棋';
+  });
   readonly thinkingText = computed(() =>
     this.thinking.value
       ? `思考中 ${Math.round(this.thinkingProgress.value * 100)}%`
-      : this.finished.value
-        ? '对局结束'
-        : this.turnLabel.value,
+      : this.reviewing.value
+        ? '复盘查看中'
+        : this.finished.value
+          ? ''
+          : this.turnLabel.value,
   );
 
   /** Sets the drawn colour. Called before the board is dealt, so nothing has to be rebuilt. */
@@ -140,6 +160,7 @@ export class GameViewModel {
     this.result.value = null;
     this.hint.value = '';
     this.busy.value = false;
+    this.reviewing.value = false;
   }
 
   pushMove(row: MoveLogRow): void {

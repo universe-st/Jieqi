@@ -23,6 +23,7 @@
 import type Phaser from 'phaser';
 import { stageRectOf, type Widget } from '@phaser-mvvm/phaser';
 import type { Difficulty } from '../ai';
+import { haptics } from '../audio/haptics';
 import type { Board } from '../core/board';
 import { toChineseNotation } from '../core/notation';
 import type { JieqiGame, MoveEvent } from '../core/rules';
@@ -40,6 +41,14 @@ import type { DrawScene } from '../scenes/DrawScene';
 import type { GameScene } from '../scenes/GameScene';
 import type { StartScene } from '../scenes/StartScene';
 import { currentScreen, type ScreenName as Screen } from '../scenes/screen';
+import { loadDifficulty, loadMode } from '../vm/prefs';
+import {
+  loadHistory,
+  summarize,
+  type GameRecord,
+  type StatsSummary,
+} from '../vm/stats';
+import { loadTutorialSeen } from '../vm/tutorial';
 
 export type SquareArg = number | string | [number, number];
 
@@ -122,6 +131,10 @@ export interface BackdoorState {
   status: string;
   /** 吃子提示 as the board has it. */
   captureHint: boolean;
+  /** True while the finished board is being inspected with the settlement panel closed (复盘). */
+  reviewing: boolean;
+  /** True while the gold hint arrow is drawn above the board. */
+  hintArrow: boolean;
   errors: number;
 }
 
@@ -222,6 +235,37 @@ export interface Backdoor {
   /** Runtime errors seen since load. The acceptance criterion is that this stays empty. */
   errors(): string[];
   clearErrors(): void;
+  // ---- 1.8 probes: local record, profile, settlement / review -------------------------------
+  /** The local record as stored: summary numbers plus the retained history (newest first). */
+  stats(): StatsSummary & { history: GameRecord[] };
+  /** The start-screen profile: tutorial flag, selected mode/difficulty, local summary. */
+  profile(): {
+    tutorialSeen: boolean;
+    tutorialOpen: boolean;
+    mode: GameMode;
+    difficulty: Difficulty;
+    stats: StatsSummary;
+  };
+  /**
+   * Closes the settlement panel into 复盘 (review) mode. Returns whether a settlement layer was open.
+   * This is the programmatic twin of pressing `resultReplay`.
+   */
+  dismissResult(): boolean;
+  /** Reopens the settlement panel from 复盘 / after a dismissal. Returns whether it is open now. */
+  openResult(): boolean;
+  /** True while the finished board is inspected with the settlement panel closed. */
+  isReviewing(): boolean;
+  /** 触感反馈 setting as persisted (`jieqi.haptics.v1`, default on). */
+  hapticsEnabled(): boolean;
+  /** Flips 触感反馈 and persists it — the programmatic twin of the `hapticsToggle` button. */
+  setHapticsEnabled(on: boolean): void;
+  /** Phase + layer flags of the board, or `null` when the board is not on screen. */
+  resultState(): {
+    phase: 'playing' | 'ending' | 'result' | 'review' | 'leaving';
+    modalOpen: boolean;
+    reviewing: boolean;
+    settled: boolean;
+  } | null;
   /** The player-visible board as one string, for eyeballing. */
   ascii(): string;
   quiesce(ms?: number): Promise<void>;
@@ -398,7 +442,7 @@ export function installBackdoor(game: Phaser.Game): Backdoor {
   };
 
   const api: Backdoor = {
-    version: '1.7.1',
+    version: '1.8.0',
 
     screen,
 
@@ -429,6 +473,8 @@ export function installBackdoor(game: Phaser.Game): Backdoor {
           mode: startScene()?.selectedMode ?? drawScene()?.gameMode ?? 'standard',
           status: '',
           captureHint: api.captureHint(),
+          reviewing: false,
+          hintArrow: false,
           errors: errors.length,
         };
       }
@@ -464,6 +510,8 @@ export function installBackdoor(game: Phaser.Game): Backdoor {
         mode: engine.mode,
         status: s.vm.status.value,
         captureHint: s.captureHint,
+        reviewing: s.isReviewing,
+        hintArrow: s.hintArrowVisible,
         errors: errors.length,
       };
     },
@@ -501,9 +549,14 @@ export function installBackdoor(game: Phaser.Game): Backdoor {
         return;
       }
       const menu = startScene();
-      // `beginGame(mode)` answers the 玩法 dialog on the caller's behalf; without a mode it opens it,
-      // and the call would then have to press a button — which is the run's business, not this one's.
-      if (menu) menu.beginGame(mode ?? menu.selectedMode);
+      // 1.8: the start screen's cards select the mode in place and `beginGame(mode)` starts directly
+      // with it. Before that, close any first-run tutorial popup (or its pending timer) and any other
+      // open layer, marking the tutorial seen — a scripted run must never be blocked by onboarding.
+      if (menu) {
+        menu.dismissTutorial();
+        menu.closeModals();
+        menu.beginGame(mode ?? menu.selectedMode);
+      }
       const reached = await api.waitForScreen('game', 20000);
       if (!reached) throw new Error(`__JIEQI__: startGame() never reached the board (screen = "${screen()}")`);
       await api.settle();
@@ -731,6 +784,63 @@ export function installBackdoor(game: Phaser.Game): Backdoor {
       errors.length = 0;
     },
 
+    // ---- 1.8 probes: local record, profile, settlement / review ---------------------------------
+
+    stats() {
+      const history = loadHistory();
+      return { ...summarize(history), history: history.map((row) => ({ ...row })) };
+    },
+
+    profile() {
+      const menu = startScene();
+      const history = menu ? menu.statsSnapshot.history : loadHistory();
+      const board = gameScene();
+      return {
+        tutorialSeen: menu ? menu.tutorialSeenFlag : loadTutorialSeen(),
+        tutorialOpen: menu ? menu.isTutorialOpen : false,
+        mode: menu ? menu.selectedMode : (board?.vm.mode.value ?? loadMode()),
+        difficulty: menu
+          ? menu.selectedDifficulty
+          : (board?.vm.difficulty.value ?? loadDifficulty()),
+        stats: summarize(history),
+      };
+    },
+
+    dismissResult() {
+      const s = gameScene();
+      if (!s) return false;
+      return s.dismissResult();
+    },
+
+    openResult() {
+      const s = gameScene();
+      if (!s) return false;
+      return s.openResult();
+    },
+
+    isReviewing() {
+      return gameScene()?.isReviewing ?? false;
+    },
+
+    hapticsEnabled() {
+      return haptics.enabled;
+    },
+
+    setHapticsEnabled(on: boolean) {
+      haptics.setEnabled(on);
+    },
+
+    resultState() {
+      const s = gameScene();
+      if (!s) return null;
+      return {
+        phase: s.matchPhase,
+        modalOpen: s.mvvm.modal.depth > 0,
+        reviewing: s.isReviewing,
+        settled: s.settled,
+      };
+    },
+
     ascii() {
       return view().join('\n');
     },
@@ -795,6 +905,9 @@ export function installBackdoor(game: Phaser.Game): Backdoor {
       sceneState.sendsCheck = new Set();
       sceneState.visiblePlies.length = 0;
       s.vm.reset();
+      // A probe position is a fresh start for the 1.8 lifecycle too: playing phase, no settlement /
+      // review state, no hint arrow, a fresh active-time clock and a match that may be recorded again.
+      s.resetAfterProbe();
       sceneState.board.clearHighlights();
       sceneState.applyFog();
       sceneState.board.reconcile(board);

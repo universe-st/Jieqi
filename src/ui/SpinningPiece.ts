@@ -54,6 +54,8 @@ export class SpinningPiece extends Phaser.GameObjects.Container {
   private readonly edge: Phaser.GameObjects.Image;
   private readonly shade: Phaser.GameObjects.Ellipse;
   private readonly halo: Phaser.GameObjects.Image;
+  /** A thin gilt ellipse on the floor under the piece — reads as a stand it spins on. */
+  private readonly pedestal: Phaser.GameObjects.Image;
 
   private readonly diameter: number;
   /** Where the piece sits when it is not mid-spin; the bob is measured from here. */
@@ -87,6 +89,13 @@ export class SpinningPiece extends Phaser.GameObjects.Container {
       .setTint(C.gold)
       .setAlpha(options.glow === false ? 0 : 0.85);
 
+    this.pedestal = scene.add
+      .image(0, this.diameter * 0.52, TEX.ring)
+      .setOrigin(0.5)
+      .setDisplaySize(this.diameter * 1.12, this.diameter * 0.24)
+      .setTint(C.gold)
+      .setAlpha(options.glow === false ? 0 : 0.3);
+
     this.edge = scene.add
       .image(0, 0, TEX.discEdge)
       .setOrigin(0.5)
@@ -97,7 +106,7 @@ export class SpinningPiece extends Phaser.GameObjects.Container {
     this.back = this.buildFace(scene, 'black', disc);
     this.faces = scene.add.container(0, 0, [this.front, this.back]);
 
-    this.add([this.halo, this.shade, this.edge, this.faces]);
+    this.add([this.halo, this.shade, this.pedestal, this.edge, this.faces]);
     scene.add.existing(this);
 
     this.showFacing(this.facing);
@@ -119,6 +128,16 @@ export class SpinningPiece extends Phaser.GameObjects.Container {
         color: hex(color === 'red' ? C.cinnabar : C.ink),
       })
       .setOrigin(0.5, 0.53);
+    // A soft carved shadow under the character, so the big face reads as engraved ivory rather than
+    // as type laid over a disc.
+    glyph.setShadow(
+      1.2,
+      2.2,
+      color === 'red' ? 'rgba(74, 19, 10, 0.38)' : 'rgba(22, 18, 14, 0.38)',
+      1.6,
+      false,
+      true,
+    );
     return scene.add.container(0, 0, [plate, glyph]);
   }
 
@@ -170,7 +189,7 @@ export class SpinningPiece extends Phaser.GameObjects.Container {
     this.edge.setAlpha(Phaser.Math.Clamp(1 - scale * EDGE_FADE, 0, 1));
     this.y = this.restY - Math.abs(Math.sin(theta)) * this.diameter * 0.05;
     // A slow tilt that returns to zero at every half turn, so it never fights the landing.
-    this.setAngle(Math.sin(theta) * 4);
+    this.setAngle(Math.sin(theta) * 4.5);
   }
 
   /**
@@ -180,27 +199,77 @@ export class SpinningPiece extends Phaser.GameObjects.Container {
    * *when* the landing happens relative to the sound and the caption.
    */
   land(): void {
+    const d = this.diameter;
+    const accent = this.facing === 'red' ? C.cinnabar : C.goldBright;
     const ring = this.scene.add
       .image(this.x, this.y, TEX.ring)
       .setOrigin(0.5)
-      .setDisplaySize(this.diameter, this.diameter)
-      .setTint(this.facing === 'red' ? C.cinnabar : C.goldBright)
+      .setDisplaySize(d * 0.72, d * 0.72)
+      .setTint(accent)
+      .setDepth(this.depth + 1)
       .setAlpha(0.9);
+    const ringBase = ring.scale;
+    ring.setScale(ringBase * 0.55);
     this.scene.tweens.add({
       targets: ring,
-      displayWidth: this.diameter * 3.1,
-      displayHeight: this.diameter * 3.1,
+      scale: ringBase * 2.35,
       alpha: 0,
-      duration: 620,
+      duration: 560,
       ease: 'Cubic.easeOut',
       onComplete: () => ring.destroy(),
     });
+
+    // A second, lighter ring trails the first — two beats instead of one flat shockwave.
+    const inner = this.scene.add
+      .image(this.x, this.y, TEX.ring)
+      .setOrigin(0.5)
+      .setDisplaySize(d * 0.5, d * 0.5)
+      .setTint(C.goldBright)
+      .setDepth(this.depth + 1)
+      .setAlpha(0.7);
+    const innerBase = inner.scale;
+    inner.setScale(innerBase * 0.5);
+    this.scene.tweens.add({
+      targets: inner,
+      scale: innerBase * 1.75,
+      alpha: 0,
+      duration: 460,
+      delay: 70,
+      ease: 'Cubic.easeOut',
+      onComplete: () => inner.destroy(),
+    });
+
+    // Six restrained gold sparks thrown outward along the pedestal's ellipse.
+    for (let i = 0; i < 6; i++) {
+      const angle = (i / 6) * Math.PI * 2 + 0.35;
+      const dist = d * (0.5 + Math.random() * 0.16);
+      const spark = this.scene.add
+        .image(this.x, this.y, TEX.spark)
+        .setOrigin(0.5)
+        .setDisplaySize(12, 12)
+        .setTint(i % 2 === 0 ? C.goldBright : accent)
+        .setDepth(this.depth + 2)
+        .setAlpha(0.9)
+        .setScale(0.6 + Math.random() * 0.35);
+      this.scene.tweens.add({
+        targets: spark,
+        x: this.x + Math.cos(angle) * dist,
+        y: this.y + Math.sin(angle) * dist * 0.72 + d * 0.04,
+        alpha: 0,
+        scale: 0.15,
+        duration: 430 + Math.random() * 170,
+        delay: 30,
+        ease: 'Quad.easeOut',
+        onComplete: () => spark.destroy(),
+      });
+    }
+
     this.scene.tweens.add({
       targets: this.halo,
       alpha: { from: 1, to: 0.85 },
-      displayWidth: this.diameter * 3.4,
-      displayHeight: this.diameter * 3.4,
-      duration: 460,
+      displayWidth: d * 3.3,
+      displayHeight: d * 3.3,
+      duration: 420,
       yoyo: true,
       ease: 'Quad.easeOut',
     });

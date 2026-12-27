@@ -14,6 +14,20 @@
     <meta name="theme-color" content="#1b1210" />
     <meta name="mobile-web-app-capable" content="yes" />
     <title>揭棋 · JieQi</title>
+    <script>
+      /*
+        Cordova's JS bridge is what turns Android's hardware/gesture back into a `backbutton` event
+        and gives us navigator.app.exitApp. It only exists inside the Cordova wrapper (assets/www/
+        cordova.js); requesting it from a plain browser 404s. Load it synchronously before the game
+        module only when the WebView user agent says we are there (Cordova 14 uses https://localhost
+        on Android, so the protocol alone is not enough).
+      */
+      (function () {
+        var ua = navigator.userAgent || '';
+        var inCordova = location.protocol === 'file:' || (/Android/i.test(ua) && /;\s*wv\)/i.test(ua));
+        if (inCordova) document.write('<script src="cordova.js"><\/script>');
+      })();
+    </script>
     <style>
       html,
       body {

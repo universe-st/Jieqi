@@ -16,6 +16,13 @@ cordova/www/
 # runtime audio cache
 .audio-cache/
 
+# local agent memory database
+.dsh-meow/
+
+# Python bytecode from local helper scripts
+__pycache__/
+*.pyc
+
 # logs / temp
 *.log
 

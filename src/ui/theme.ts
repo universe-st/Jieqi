@@ -40,10 +40,14 @@ export const JIEQI_THEME: Theme = {
     focusRing: C.goldBright,
   },
   fontFamily: SERIF_STACK,
-  fontSize: { xs: 12, sm: 14, md: 16, lg: 20, xl: 26 },
+  // 1.8 readability pass: body/meta copy one step up (the canvas is scaled down to as little as
+  // ~0.71× on a 360×640 phone, so 12 design px was closer to 8.5 CSS px than to a legible caption).
+  fontSize: { xs: 13, sm: 15, md: 17, lg: 21, xl: 27 },
   spacing: { xs: 4, sm: 8, md: 12, lg: 16, xl: 24 },
   radius: { sm: 3, md: 6, lg: 10, pill: 999 },
-  controlHeight: { sm: 30, md: 38, lg: 46 },
+  // Mobile touch targets: every button is at least 44 design px tall, primary actions 54. The start
+  // screen, dialogs and the board's action row all inherit these through their `size` tokens.
+  controlHeight: { sm: 44, md: 48, lg: 54 },
   borderWidth: 1,
   focusRingWidth: 2,
   // Slightly slower than the framework default: 古风 UI reads as considered, not snappy.

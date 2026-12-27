@@ -1,20 +1,30 @@
 /**
- * The two settings dialogs, shared by the start menu and the in-game HUD.
+ * Dialogs shared by the start menu, the board HUD and the end-of-match flow.
  *
  * They live here rather than inside a scene because both screens need exactly the same thing — the menu
  * has 难度设置 / 音量设置 as menu entries, and the board keeps them one tap away in the top bar — and two
  * copies of a mixer is how a slider ends up writing to a different place than the label it sits next to.
  *
- * Both are built with the Compose DSL and handed to the plugin's modal stack, so `Esc`, the scrim and
- * the focus trap come for free.
+ * Every dialog is built with the Compose DSL and handed to the plugin's modal stack, so `Esc`, the
+ * scrim, the focus trap and the back-button handling (see each scene's `onBack`) come for free. Each
+ * modal layer has its own debug name (`tutorial`, `stats`, `result`, `volume`, …) and every button a
+ * stable `name`, so the acceptance run can find and press them like any other control.
+ *
+ * The 1.8 additions:
+ *  - {@link openTutorialDialog} — 三步上手, opened once on first launch and from the start screen.
+ *  - {@link openStatsDialog} — local record summary, per-mode splits and the recent-match list, with a
+ *    two-step 清空.
+ *  - {@link openResultDialog} — the end-of-match panel: result, reason, public match facts, record
+ *    change, and 再来一局 / 复盘 / 返回菜单.
  */
 
-import { ref } from '@phaser-mvvm/core';
+import { computed, ref } from '@phaser-mvvm/core';
 import type { MVVMPlugin } from '@phaser-mvvm/phaser';
 import {
   Button,
   Column,
   Divider,
+  List,
   Panel,
   Row,
   Scroll,
@@ -25,11 +35,19 @@ import {
 
 import { DIFFICULTY, type Difficulty } from '../ai';
 import type { AudioDirector } from '../audio/AudioDirector';
+import { haptics } from '../audio/haptics';
 import { MODE_NAME, type GameMode } from '../core/types';
 import { DIFFICULTY_LABEL } from '../vm/GameViewModel';
 import { DIFFICULTIES } from '../vm/prefs';
+import {
+  formatDuration,
+  summarize,
+  type GameOutcome,
+  type GameRecord,
+} from '../vm/stats';
+import { TUTORIAL_MODE_LINES, TUTORIAL_STEPS } from '../vm/tutorial';
 
-/** The ways to play, in the order the dialog lists them. */
+/** The ways to play, in the order the dialogs list them. */
 export const MODES: readonly GameMode[] = ['standard', 'mixed', 'fog'];
 
 /**
@@ -45,6 +63,16 @@ export const MODE_HINT: Readonly<Record<GameMode, string>> = {
   standard: '双方各执十五枚暗子：翻开的永远是自己人，暗子只知道格位、不知道身份。',
   mixed: '红黑三十枚棋子混洗后背面朝上：己方半场的暗子暂时归你，翻开若是敌方棋子，该子当场易主。',
   fog: '标准玩法 + 视野：只能看到己方棋子能看见的格子，其余被迷雾覆盖；迷雾挡住将帅碰头。',
+};
+
+/**
+ * The two-line label on each 玩法 card on the start screen. Short enough to sit under a 48 px button
+ * in a three-column row, and distinct in what it says: deal, hand-over and winning condition.
+ */
+export const MODE_CARD_HINT: Readonly<Record<GameMode, string>> = {
+  standard: '各执暗子 · 翻开见真章',
+  mixed: '红黑混洗 · 翻开或易主',
+  fog: '视野受限 · 吃王才获胜',
 };
 
 /**
@@ -93,7 +121,7 @@ export const MODE_RULES: Readonly<Record<GameMode, readonly string[]>> = {
 export function openModeHelpDialog(plugin: MVVMPlugin, mode: GameMode): void {
   plugin.modal.open(
     () => {
-      Panel({ variant: 'surface', radius: 12, padding: 16, width: 316, gap: 10 }, () => {
+      Panel({ variant: 'surface', radius: 12, padding: 16, width: 340, gap: 10 }, () => {
         Row({ width: 'fill', alignItems: 'center' }, () => {
           Text(`玩法介绍 · ${MODE_NAME[mode]}`, { size: 'lg', name: 'helpTitle' });
           Spacer({ flex: true });
@@ -111,7 +139,7 @@ export function openModeHelpDialog(plugin: MVVMPlugin, mode: GameMode): void {
           Button('关闭', {
             variant: 'primary',
             size: 'sm',
-            width: 76,
+            width: 96,
             name: 'helpClose',
             onClick: () => plugin.modal.closeTop(),
           });
@@ -123,13 +151,11 @@ export function openModeHelpDialog(plugin: MVVMPlugin, mode: GameMode): void {
 }
 
 /**
- * 玩法选择 — the dialog 开始游戏 opens.
+ * 玩法选择 — the dialog 开始游戏 used to open.
  *
- * It sits on the way in rather than in a settings screen because the mode is not a preference like the
- * volume: it decides what the deal *is*, so it can only be asked before a board exists. Picking one
- * starts the match in the same tap (the caller hands over to 定先后), and the choice is remembered for
- * next time — a player who wants 混斗 wants it every game, and one who does not should never see it
- * again by accident.
+ * Kept exported for compatibility (and for any script that still wants the old question): since 1.8 the
+ * start screen's cards select the mode in place and 开始对局 goes straight to 定先后, so the main flow
+ * no longer opens this dialog.
  */
 export function openModeDialog(
   plugin: MVVMPlugin,
@@ -140,7 +166,7 @@ export function openModeDialog(
 
   plugin.modal.open(
     () => {
-      Panel({ variant: 'surface', radius: 12, padding: 16, width: 316, gap: 10 }, () => {
+      Panel({ variant: 'surface', radius: 12, padding: 16, width: 330, gap: 10 }, () => {
         Row({ width: 'fill', alignItems: 'center' }, () => {
           Text('玩 法', { size: 'lg', name: 'modeTitle' });
           Spacer({ flex: true });
@@ -173,7 +199,7 @@ export function openModeDialog(
           Button('取消', {
             variant: 'ghost',
             size: 'sm',
-            width: 76,
+            width: 84,
             name: 'modeCancel',
             onClick: () => plugin.modal.closeTop(),
           });
@@ -181,6 +207,450 @@ export function openModeDialog(
       });
     },
     { name: 'mode', scrim: 0.6 },
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 新手引导 — 三步上手
+// ---------------------------------------------------------------------------------------------
+
+export interface TutorialDialogOptions {
+  /** Called exactly once when the dialog leaves the stack, whatever closed it. */
+  onClose?: () => void;
+  /** Called by 「开始对局」 after the dialog has closed. Omit to make the primary button just close. */
+  onStart?: () => void;
+}
+
+/**
+ * 三步上手 — the first-run tutorial, also re-openable from the start screen's 玩法指引 entry.
+ *
+ * Three numbered cards (暗子按格走 / 走完翻开 / 目标与胜负) plus one sentence per mode, in a scrollable
+ * viewport pinned to 470 design px: the panel is ~650 px tall, so it fits comfortably inside the
+ * 450×900 design canvas and therefore inside every supported viewport (360×640 included, where the
+ * whole canvas is scaled rather than reflowed).
+ *
+ * Two ways out, both named:
+ *  - `tutorialClose` — just close (a returning player can then change difficulty or mode first);
+ *  - `tutorialStart` — close and start a match with the selected mode (`onStart`).
+ * Closing by scrim or hardware back also fires `onClose`, which is what marks the tutorial as seen.
+ */
+export function openTutorialDialog(
+  plugin: MVVMPlugin,
+  options: TutorialDialogOptions = {},
+): void {
+  plugin.modal.open(
+    () => {
+      Panel({ variant: 'surface', radius: 12, padding: 16, width: 344, gap: 10 }, () => {
+        Row({ width: 'fill', alignItems: 'center' }, () => {
+          Text('三步上手', { size: 'lg', name: 'tutorialTitle' });
+          Spacer({ flex: true });
+          Text('揭棋 · 新手引导', { size: 'xs', tone: 'muted' });
+        });
+        Divider({});
+        Scroll({ direction: 'vertical', width: 'fill', height: 470, name: 'tutorialScroll' }, () => {
+          Column({ width: 'fill', gap: 8, padding: { right: 4, bottom: 4 } }, () => {
+            for (const step of TUTORIAL_STEPS) {
+              Panel(
+                { variant: 'surfaceAlt', radius: 8, padding: 10, width: 'fill', gap: 3 },
+                () => {
+                  Text(step.title, { size: 'md', tone: 'warning' });
+                  Text(step.body, { size: 'sm', tone: 'default', wrap: true });
+                },
+              );
+            }
+            Text('三种玩法，一句看懂', { size: 'sm', tone: 'warning' });
+            for (const mode of MODES) {
+              Text(TUTORIAL_MODE_LINES[mode], { size: 'xs', tone: 'muted', wrap: true });
+            }
+            Text('暗子被吃时背面离盘：只有吃子方看得到它是什么；对局结束后，所有暗子与棋谱都会摊开供复盘。', {
+              size: 'xs',
+              tone: 'muted',
+              wrap: true,
+            });
+          });
+        });
+        Divider({});
+        Row({ width: 'fill', gap: 8, alignItems: 'center' }, () => {
+          Button('关闭', {
+            variant: 'ghost',
+            size: 'sm',
+            width: 118,
+            name: 'tutorialClose',
+            onClick: () => plugin.modal.closeTop(),
+          });
+          Spacer({ flex: true });
+          Button(options.onStart ? '开始对局' : '知道了', {
+            variant: 'primary',
+            size: 'sm',
+            width: 150,
+            name: 'tutorialStart',
+            onClick: () => {
+              const start = options.onStart;
+              plugin.modal.closeTop();
+              start?.();
+            },
+          });
+        });
+      });
+    },
+    {
+      name: 'tutorial',
+      scrim: 0.68,
+      onClose: () => {
+        options.onClose?.();
+      },
+    },
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 本地战绩
+// ---------------------------------------------------------------------------------------------
+
+const OUTCOME_LABEL: Readonly<Record<GameOutcome, string>> = {
+  win: '胜',
+  loss: '负',
+  draw: '和',
+};
+
+const OUTCOME_TONE = {
+  win: 'success',
+  loss: 'danger',
+  draw: 'warning',
+} as const;
+
+/** `12月27日 09:40` in the player's local time. */
+function formatWhen(at: number): string {
+  const date = new Date(at);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export interface StatsDialogOptions {
+  /** Wipes the persistent history. The dialog clears its own copy on top of calling this. */
+  onClear?: () => void;
+}
+
+/**
+ * 本地战绩 — summary numbers, per-mode splits, recent matches and a two-step 清空.
+ *
+ * `history` is passed in by the caller (and snapshotted into a local `ref` so the clear can re-render
+ * without rebuilding the modal). The 清空 button opens a nested confirmation layer
+ * (`statsClearConfirm` / `statsClearCancel`) rather than clearing on one tap: it is the only
+ * irreversible action in the game.
+ */
+export function openStatsDialog(
+  plugin: MVVMPlugin,
+  history: readonly GameRecord[],
+  options: StatsDialogOptions = {},
+): void {
+  const items = ref<GameRecord[]>([...history]);
+  const summary = computed(() => summarize(items.value));
+
+  const askClear = (): void => {
+    if (items.value.length === 0) return;
+    plugin.modal.open(
+      () => {
+        Panel({ variant: 'surface', radius: 12, padding: 16, width: 320, gap: 12 }, () => {
+          Text('清空本地战绩？', { size: 'lg', name: 'statsClearTitle' });
+          Text('全部对局记录、各玩法统计与连胜都会删除，无法恢复。', {
+            size: 'sm',
+            tone: 'muted',
+            wrap: true,
+          });
+          Row({ width: 'fill', gap: 8, justifyContent: 'end' }, () => {
+            Button('取消', {
+              variant: 'ghost',
+              size: 'sm',
+              width: 108,
+              name: 'statsClearCancel',
+              onClick: () => plugin.modal.closeTop(),
+            });
+            Button('确认清空', {
+              variant: 'danger',
+              size: 'sm',
+              width: 120,
+              name: 'statsClearConfirm',
+              onClick: () => {
+                plugin.modal.closeTop();
+                options.onClear?.();
+                items.value = [];
+              },
+            });
+          });
+        });
+      },
+      { name: 'statsClearLayer', scrim: 0.5 },
+    );
+  };
+
+  plugin.modal.open(
+    () => {
+      Panel({ variant: 'surface', radius: 12, padding: 16, width: 344, gap: 10 }, () => {
+        Row({ width: 'fill', alignItems: 'center' }, () => {
+          Text('本地战绩', { size: 'lg', name: 'statsTitle' });
+          Spacer({ flex: true });
+          Text('只保存在本机', { size: 'xs', tone: 'muted' });
+        });
+        Divider({});
+        Scroll({ direction: 'vertical', width: 'fill', height: 480, name: 'statsScroll' }, () => {
+          Column({ width: 'fill', gap: 8, padding: { right: 4, bottom: 4 } }, () => {
+            Panel(
+              { variant: 'surfaceAlt', radius: 8, padding: 10, width: 'fill', gap: 6 },
+              () => {
+                Row({ width: 'fill', gap: 8, alignItems: 'center' }, () => {
+                  Column({ gap: 0, grow: 1 }, () => {
+                    Text('总场次', { size: 'xs', tone: 'muted' });
+                    Text(() => `${summary.value.total}`, { size: 'lg', name: 'statsTotal' });
+                  });
+                  Column({ gap: 0, grow: 1 }, () => {
+                    Text('胜率', { size: 'xs', tone: 'muted' });
+                    Text(
+                      () =>
+                        summary.value.total > 0
+                          ? `${Math.round(summary.value.winRate * 100)}%`
+                          : '—',
+                      { size: 'lg', name: 'statsWinRate' },
+                    );
+                  });
+                  Column({ gap: 0, grow: 1 }, () => {
+                    Text('当前连胜', { size: 'xs', tone: 'muted' });
+                    Text(() => `${summary.value.currentStreak}`, {
+                      size: 'lg',
+                      tone: 'warning',
+                      name: 'statsCurrentStreak',
+                    });
+                  });
+                });
+                Text(
+                  () =>
+                    `胜 ${summary.value.wins} · 负 ${summary.value.losses} · 和 ${summary.value.draws} · 最长连胜 ${summary.value.bestStreak}`,
+                  { size: 'xs', tone: 'muted', wrap: true, name: 'statsBreakdown' },
+                );
+              },
+            );
+
+            Text('各玩法', { size: 'sm', tone: 'warning' });
+            Row({ width: 'fill', gap: 6, alignItems: 'stretch' }, () => {
+              for (const mode of MODES) {
+                Panel(
+                  { variant: 'surfaceAlt', radius: 8, padding: 8, grow: 1, gap: 2 },
+                  () => {
+                    Text(MODE_NAME[mode], { size: 'xs', tone: 'muted' });
+                    Text(() => `${summary.value.byMode[mode].total} 场`, { size: 'md' });
+                    Text(
+                      () =>
+                        `${summary.value.byMode[mode].wins}胜 ${summary.value.byMode[mode].losses}负 ${summary.value.byMode[mode].draws}和`,
+                      { size: 'xs', tone: 'muted' },
+                    );
+                  },
+                );
+              }
+            });
+
+            Text('最近对局', { size: 'sm', tone: 'warning' });
+            List(
+              {
+                items: () => items.value,
+                key: (row) => row.id,
+                width: 'fill',
+                gap: 4,
+                name: 'statsList',
+                empty: () => {
+                  Text('还没有完成的本地对局。下一局下完，这里就会出现记录。', {
+                    size: 'xs',
+                    tone: 'muted',
+                    wrap: true,
+                  });
+                },
+              },
+              (row) => {
+                Row({ width: 'fill', height: 40, gap: 8, alignItems: 'center' }, () => {
+                  Text(OUTCOME_LABEL[row.outcome], {
+                    size: 'md',
+                    tone: OUTCOME_TONE[row.outcome],
+                    width: 22,
+                  });
+                  Column({ gap: 0, grow: 1 }, () => {
+                    Text(`${MODE_NAME[row.mode]} · ${DIFFICULTY_LABEL[row.difficulty]}`, {
+                      size: 'sm',
+                    });
+                    Text(formatWhen(row.at), { size: 'xs', tone: 'muted' });
+                  });
+                  Column({ gap: 0, grow: 1 }, () => {
+                    Text(`${row.plies} 手`, { size: 'sm', align: 'right' });
+                    Text(formatDuration(row.durationMs), {
+                      size: 'xs',
+                      tone: 'muted',
+                      align: 'right',
+                    });
+                  });
+                });
+              },
+            );
+          });
+        });
+        Divider({});
+        Row({ width: 'fill', gap: 8, alignItems: 'center' }, () => {
+          Button('清空战绩', {
+            variant: 'danger',
+            size: 'sm',
+            width: 128,
+            name: 'statsClear',
+            disabled: () => items.value.length === 0,
+            onClick: askClear,
+          });
+          Spacer({ flex: true });
+          Button('关闭', {
+            variant: 'primary',
+            size: 'sm',
+            width: 104,
+            name: 'statsClose',
+            onClick: () => plugin.modal.closeTop(),
+          });
+        });
+      });
+    },
+    { name: 'stats', scrim: 0.66 },
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 终局结算
+// ---------------------------------------------------------------------------------------------
+
+export interface ResultDialogData {
+  outcome: GameOutcome;
+  /** 胜 / 负 / 和棋 — the large line at the top. */
+  headline: string;
+  /** The engine's Chinese reason (`result.text`). */
+  reason: string;
+  modeLabel: string;
+  difficultyLabel: string;
+  plies: number;
+  durationMs: number;
+  /** Public capture counts: pieces taken by the player and by the computer. */
+  captures: { player: number; ai: number };
+  /** e.g. `已记入本地战绩：共 12 场 · 7胜 3负 2和` (or the silent-degradation line). */
+  recordLine: string;
+  /** e.g. `当前连胜 2 · 最长连胜 4`。 */
+  streakLine: string;
+}
+
+export interface ResultDialogOptions {
+  onAgain: () => void;
+  onReplay: () => void;
+  onMenu: () => void;
+  /**
+   * Dismissed without pressing one of its buttons (scrim click, Escape/back). The scene uses this to
+   * move into review mode, which is the same place `resultReplay` leads.
+   */
+  onDismiss?: () => void;
+}
+
+/**
+ * 终局结算 — the end-of-match panel.
+ *
+ * It shows only public facts: result and reason, mode and difficulty, plies, elapsed time, capture
+ * counts for both sides and the local-record change. The buttons are the stable E2E names:
+ * `resultAgain` (再来一局 → redraw/定先后), `resultReplay` (复盘 → close the panel and look at the
+ * final board with its reveal and move log) and `resultMenu` (返回菜单).
+ */
+export function openResultDialog(
+  plugin: MVVMPlugin,
+  data: ResultDialogData,
+  options: ResultDialogOptions,
+): void {
+  const tone = OUTCOME_TONE[data.outcome];
+  const close = (run: () => void): void => {
+    plugin.modal.closeTop();
+    run();
+  };
+
+  plugin.modal.open(
+    () => {
+      Panel({ variant: 'surface', radius: 14, padding: 18, width: 348, gap: 10 }, () => {
+        Column({ width: 'fill', gap: 2, alignItems: 'center' }, () => {
+          Text('对局结算', { size: 'xs', tone: 'muted' });
+          Text(data.headline, { size: 38, tone, name: 'resultHeadline', align: 'center' });
+          Text(data.reason, {
+            size: 'sm',
+            tone: 'muted',
+            wrap: true,
+            align: 'center',
+            name: 'resultReason',
+          });
+        });
+        Divider({});
+        Column({ width: 'fill', gap: 5 }, () => {
+          Row({ width: 'fill', alignItems: 'center', gap: 8 }, () => {
+            Text('玩法', { size: 'xs', tone: 'muted', width: 44 });
+            Text(`${data.modeLabel} · ${data.difficultyLabel}`, { size: 'sm', name: 'resultMode' });
+          });
+          Row({ width: 'fill', alignItems: 'center', gap: 8 }, () => {
+            Text('手数', { size: 'xs', tone: 'muted', width: 44 });
+            Text(`${data.plies} 手`, { size: 'sm', name: 'resultPlies' });
+          });
+          Row({ width: 'fill', alignItems: 'center', gap: 8 }, () => {
+            Text('用时', { size: 'xs', tone: 'muted', width: 44 });
+            Text(formatDuration(data.durationMs), { size: 'sm', name: 'resultDuration' });
+          });
+          Row({ width: 'fill', alignItems: 'center', gap: 8 }, () => {
+            Text('吃子', { size: 'xs', tone: 'muted', width: 44 });
+            Text(`你 ${data.captures.player} 枚 · 电脑 ${data.captures.ai} 枚`, {
+              size: 'sm',
+              name: 'resultCaptures',
+            });
+          });
+        });
+        Divider({});
+        Panel(
+          { variant: 'surfaceAlt', radius: 8, padding: 10, width: 'fill', gap: 2 },
+          () => {
+            Text(data.recordLine, { size: 'xs', tone: 'default', wrap: true, name: 'resultRecord' });
+            Text(data.streakLine, { size: 'xs', tone: 'muted', wrap: true, name: 'resultStreak' });
+          },
+        );
+        Divider({});
+        Column({ width: 'fill', gap: 8 }, () => {
+          Button('再来一局', {
+            variant: 'primary',
+            size: 'lg',
+            width: 'fill',
+            name: 'resultAgain',
+            label: '再来一局（重新定先后）',
+            onClick: () => close(options.onAgain),
+          });
+          Row({ width: 'fill', gap: 8, alignItems: 'center' }, () => {
+            Button('复盘查看', {
+              variant: 'secondary',
+              size: 'md',
+              width: 148,
+              name: 'resultReplay',
+              label: '复盘查看终局棋盘',
+              onClick: () => close(options.onReplay),
+            });
+            Button('返回菜单', {
+              variant: 'secondary',
+              size: 'md',
+              width: 148,
+              name: 'resultMenu',
+              onClick: () => close(options.onMenu),
+            });
+          });
+        });
+      });
+    },
+    {
+      name: 'result',
+      scrim: 0.64,
+      onClose: (reason) => {
+        // Only an unprompted dismissal lands in review mode. Button presses close the layer with
+        // reason `api` and run their own callback (again / replay / menu); a scene teardown is `scene`.
+        if (reason === 'back' || reason === 'backdrop') options.onDismiss?.();
+      },
+    },
   );
 }
 
@@ -203,6 +673,9 @@ export function openVolumeDialog(plugin: MVVMPlugin, audio: AudioDirector): void
   const music = ref(audio.musicVolume);
   const sfx = ref(audio.sfxVolume);
   const muted = ref(audio.muted);
+  // 触感反馈 lives in the same dialog as the two audio channels: it is the third "how loud is the
+  // feedback" setting. `haptics` owns persistence (`jieqi.haptics.v1`); this ref only drives the label.
+  const hapticsOn = ref(haptics.enabled);
   let lastPreview = audio.sfxVolume;
   const close = (): void => {
     plugin.modal.closeTop();
@@ -210,7 +683,7 @@ export function openVolumeDialog(plugin: MVVMPlugin, audio: AudioDirector): void
 
   plugin.modal.open(
     () => {
-      Panel({ variant: 'surface', radius: 12, padding: 16, width: 316, gap: 12 }, () => {
+      Panel({ variant: 'surface', radius: 12, padding: 16, width: 330, gap: 12 }, () => {
         Row({ width: 'fill', alignItems: 'center' }, () => {
           Text('音 量', { size: 'lg', name: 'volumeTitle' });
           Spacer({ flex: true });
@@ -222,13 +695,13 @@ export function openVolumeDialog(plugin: MVVMPlugin, audio: AudioDirector): void
         Divider({});
 
         Row({ width: 'fill', alignItems: 'center', gap: 10 }, () => {
-          Text('音乐', { size: 'sm', width: 34 });
+          Text('音乐', { size: 'sm', width: 40 });
           Slider({
             value: music,
             min: 0,
             max: 1,
             step: 0.05,
-            height: 32,
+            height: 40,
             grow: 1,
             name: 'musicVolumeSlider',
             label: '音乐音量',
@@ -236,17 +709,17 @@ export function openVolumeDialog(plugin: MVVMPlugin, audio: AudioDirector): void
               audio.musicVolume = value;
             },
           });
-          Text(() => `${Math.round(music.value * 100)}%`, { size: 'sm', width: 40, tone: 'muted' });
+          Text(() => `${Math.round(music.value * 100)}%`, { size: 'sm', width: 44, tone: 'muted' });
         });
 
         Row({ width: 'fill', alignItems: 'center', gap: 10 }, () => {
-          Text('音效', { size: 'sm', width: 34 });
+          Text('音效', { size: 'sm', width: 40 });
           Slider({
             value: sfx,
             min: 0,
             max: 1,
             step: 0.05,
-            height: 32,
+            height: 40,
             grow: 1,
             name: 'sfxVolumeSlider',
             label: '音效音量',
@@ -259,7 +732,29 @@ export function openVolumeDialog(plugin: MVVMPlugin, audio: AudioDirector): void
               }
             },
           });
-          Text(() => `${Math.round(sfx.value * 100)}%`, { size: 'sm', width: 40, tone: 'muted' });
+          Text(() => `${Math.round(sfx.value * 100)}%`, { size: 'sm', width: 44, tone: 'muted' });
+        });
+
+        Row({ width: 'fill', gap: 8, alignItems: 'center' }, () => {
+          Button(() => `${hapticsOn.value ? '☑' : '☐'}　触感反馈`, {
+            toggle: true,
+            value: hapticsOn,
+            variant: () => (hapticsOn.value ? 'primary' : 'secondary'),
+            size: 'sm',
+            grow: 1,
+            name: 'hapticsToggle',
+            label: '触感反馈',
+            onValueChange: (on) => {
+              haptics.setEnabled(on);
+              // 打开的瞬间给一次轻触预览，玩家立刻知道这台设备是否真的有触感。
+              if (on) haptics.pulse('selection');
+            },
+          });
+          Text(() => (hapticsOn.value ? '落子 / 选子 / 结算时轻振' : '已关闭'), {
+            size: 'xs',
+            tone: 'muted',
+            width: 156,
+          });
         });
 
         Row({ width: 'fill', gap: 8, alignItems: 'center' }, () => {
@@ -268,6 +763,7 @@ export function openVolumeDialog(plugin: MVVMPlugin, audio: AudioDirector): void
             value: muted,
             variant: () => (muted.value ? 'danger' : 'secondary'),
             size: 'sm',
+            width: 112,
             name: 'muteToggle',
             onValueChange: (on) => {
               audio.muted = on;
@@ -277,7 +773,7 @@ export function openVolumeDialog(plugin: MVVMPlugin, audio: AudioDirector): void
           Button('关闭', {
             variant: 'primary',
             size: 'sm',
-            width: 76,
+            width: 96,
             name: 'volumeClose',
             onClick: close,
           });
@@ -314,7 +810,7 @@ export function openDifficultyDialog(
 
   plugin.modal.open(
     () => {
-      Panel({ variant: 'surface', radius: 12, padding: 16, width: 316, gap: 10 }, () => {
+      Panel({ variant: 'surface', radius: 12, padding: 16, width: 334, gap: 10 }, () => {
         Row({ width: 'fill', alignItems: 'center' }, () => {
           Text('难 度', { size: 'lg', name: 'difficultyTitle' });
           Spacer({ flex: true });
@@ -370,7 +866,7 @@ export function openDifficultyDialog(
           Button('关闭', {
             variant: 'primary',
             size: 'sm',
-            width: 76,
+            width: 96,
             name: 'difficultyClose',
             onClick: close,
           });

@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 import { JieqiGame, type MoveEvent } from '../src/core/rules';
 import { KIND_NAME } from '../src/core/types';
 import { resetIds } from './support/position';
-import { captureLabel, trayChips } from '../src/vm/tray';
+import { captureLabel, trayChips, visibleTrayEvents } from '../src/vm/tray';
 
 /**
  * Plays a game with the given policy until the predicate is satisfied, and returns the move list.
@@ -49,6 +49,32 @@ function captureFirst(
 }
 
 describe('captured trays', () => {
+  it('迷雾: hides tray events from moves the player could not see until the match is over', () => {
+    // Three plies, the middle one played in the fog. A tray built from the public slice must not
+    // even know the hidden capture exists (no chip, no count); the endgame reveal restores it.
+    const events = [
+      { color: 'red', captured: null },
+      { color: 'black', captured: { color: 'red', pieceId: 90, kind: 'R', hidden: false } },
+      { color: 'red', captured: { color: 'black', pieceId: 91, kind: 'P', hidden: true } },
+    ] as unknown as MoveEvent[];
+    const visiblePlies = [true, false, true];
+
+    const publicSlice = visibleTrayEvents(events, visiblePlies, true, false);
+    expect(publicSlice).toEqual([events[0], events[2]]);
+    // The AI tray (red pieces taken) stays empty: the invisible black capture leaks neither fact nor count.
+    expect(trayChips(publicSlice, 'red', 'red')).toHaveLength(0);
+    expect(trayChips(publicSlice, 'red', 'black')).toHaveLength(1);
+
+    // After the result the whole record is public, including the capture that happened in the fog.
+    expect(visibleTrayEvents(events, visiblePlies, true, true)).toHaveLength(3);
+    expect(trayChips(events, 'red', 'red', { revealHidden: true })).toHaveLength(1);
+
+    // Non-fog modes (and 混斗, which is never fog) always carry the full list.
+    expect(visibleTrayEvents(events, visiblePlies, false, false)).toBe(events);
+    // A missing visibility record fails closed, not open.
+    expect(visibleTrayEvents(events, [true], true, false)).toHaveLength(1);
+  });
+
   it('shows a piece taken face up as a solid face, to both sides', () => {
     const events = playUntil(
       7,

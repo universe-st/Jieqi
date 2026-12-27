@@ -9,8 +9,8 @@
 import Phaser from 'phaser';
 import type { Board } from '../core/board';
 import type { CapturedInfo, DuelInfo, MoveEvent } from '../core/rules';
-import { type Move, SQUARES, fileOf, rankOf } from '../core/types';
-import { dust, impact } from './fx';
+import { type Move, SQUARES } from '../core/types';
+import { dust, impact, landingRipple } from './fx';
 import {
   BOARD_HEIGHT,
   BOARD_MARGIN,
@@ -26,14 +26,6 @@ import {
 import { PieceView, REVEALED_ALPHA } from './PieceView';
 import { BAKE_SCALE } from './render-scale';
 import { TEX } from './textures';
-
-/** The 炮/兵 points that carry the little corner brackets on a real board. */
-const MARKED_SQUARES: readonly number[] = [
-  1 + 2 * 9, 7 + 2 * 9, // cannons, black side
-  1 + 7 * 9, 7 + 7 * 9, // cannons, red side
-  0 + 3 * 9, 2 + 3 * 9, 4 + 3 * 9, 6 + 3 * 9, 8 + 3 * 9, // black soldiers
-  0 + 6 * 9, 2 + 6 * 9, 4 + 6 * 9, 6 + 6 * 9, 8 + 6 * 9, // red soldiers
-];
 
 /**
  * The audible moments of a board animation.
@@ -143,10 +135,13 @@ export class BoardView {
     // Created up front so the hit handler below can safely read `this.root` at click time.
     this.root = scene.add.container(x, y, []);
 
-    const boardGfx = scene.make.graphics({ x: 0, y: 0 }, false);
-    drawBoardPanel(boardGfx);
-    drawGrid(boardGfx);
-    drawMarks(boardGfx);
+    // The whole static panel — wood, bevels, gilt frame, river wash, grid and brackets — is one baked
+    // texture (`textures.ts` / `canvas-art.ts`), drawn at BAKE_SCALE and displayed at exactly the
+    // geometry constants every hit test already uses.
+    const boardImg = scene.add
+      .image(0, 0, TEX.boardPanel)
+      .setOrigin(0, 0)
+      .setDisplaySize(BOARD_WIDTH, BOARD_HEIGHT);
 
     this.markGfx = scene.make.graphics({ x: 0, y: 0 }, false);
     this.checkGlow = scene.add
@@ -177,7 +172,7 @@ export class BoardView {
     });
 
     this.root.add([
-      boardGfx,
+      boardImg,
       ...riverLabels(scene, this.flipped),
       this.checkGlow,
       this.markGfx,
@@ -285,7 +280,8 @@ export class BoardView {
       if (this.fogVisible !== null && !this.fogVisible.has(sq)) view.setVisible(false);
       const local = this.local(sq);
       const fromY = local.y > BOARD_HEIGHT / 2 ? BOARD_HEIGHT + 90 : -90;
-      jobs.push(view.dropIn(local.x, local.y, index * 26, fromY));
+      // 22 ms apart: a brisk, even pour that finishes in about a second (the scene's seatbelt is 3 s).
+      jobs.push(view.dropIn(local.x, local.y, index * 22, fromY));
       index += 1;
     }
     await this.track(Promise.all(jobs));
@@ -300,22 +296,25 @@ export class BoardView {
    * the ending turns every remaining 暗子 over, in a wave from one end of the board to the other, and
    * leaves them dimmed so they are never confused with the pieces that were played face up.
    *
-   * Fire-and-forget for the caller but tracked like any other board animation, so `settled` — which is
-   * what an acceptance run waits on — accounts for the reveal.
+   * Tracked like any other board animation: the returned promise resolves when the last piece has
+   * turned over, so the scene can play the reveal as a visible beat *before* the settlement sheet
+   * covers the board. `settled` therefore also accounts for the reveal.
    */
-  revealHidden(board: Board): void {
+  revealHidden(board: Board): Promise<void> {
     this.over = true;
+    const jobs: Promise<void>[] = [];
     let index = 0;
     for (let sq = 0; sq < SQUARES; sq++) {
       const piece = board.at(sq);
       if (!piece || !piece.hidden) continue;
       const view = this.pieces.get(piece.id) ?? this.spawn(board, piece.id, sq);
-      // 30 ms apart, capped: a wave that reads as one gesture rather than twenty separate events. A
-      // worst case board (30 暗子, nothing turned over all game) sweeps in 0.9 s and is done turning in
-      // about 1.3 s, which is the right price for the last thing the player sees.
-      void this.track(view.revealHidden(piece.kind, Math.min(index * 30, 900)));
+      // 26 ms apart, capped: a wave that reads as one gesture rather than twenty separate events. A
+      // worst case board (30 暗子, nothing turned over all game) sweeps in 0.76 s and is done turning
+      // in about 1.15 s, which is the right price for the last thing the player sees.
+      jobs.push(this.track(view.revealHidden(piece.kind, Math.min(index * 26, 760))));
       index += 1;
     }
+    return Promise.all(jobs).then(() => undefined);
   }
 
   /** True once the endgame reveal has been asked for. */
@@ -361,13 +360,22 @@ export class BoardView {
       // set before calling playMove. It fades in over the glide (glideTo's fadeIn).
       const emerges =
         !mover.visible && this.fogVisible !== null && this.fogVisible.has(event.move.to);
-      const glide = mover.glideTo(target.x, target.y, { fadeIn: emerges });
-      // Turn the piece over just before it lands: early enough to be part of the move, late enough
-      // that the eye has already followed it across the board.
+      const glide = mover.glideTo(target.x, target.y, {
+        fadeIn: emerges,
+        // The stone knock, the faint ripple and the dust all land on the frame the piece touches down —
+        // not when the squash that follows has finished settling.
+        onTouchdown: () => {
+          this.options.onCue?.('place');
+          landingRipple(this.scene, target.x, target.y, this.pieceLayer.depth + 4);
+          dust(this.scene, target.x, target.y, this.pieceLayer.depth + 5);
+        },
+      });
+      // Turn the piece over during the flight, so the reveal is part of the move rather than a
+      // separate event after it: 90 ms in, the flip's spring-back lands about when the piece does.
       const flip =
         event.wasHidden && kind
           ? new Promise<void>((resolve) => {
-              this.scene.time.delayedCall(130, () => {
+              this.scene.time.delayedCall(90, () => {
                 this.options.onCue?.('reveal');
                 void mover.flipTo(kind).then(resolve);
               });
@@ -376,9 +384,6 @@ export class BoardView {
       jobs.push(
         (async () => {
           await glide;
-          // The knock lands with the dust, not when the tween was queued.
-          this.options.onCue?.('place');
-          dust(this.scene, target.x, target.y, this.pieceLayer.depth + 5);
           await flip;
         })(),
       );
@@ -516,6 +521,8 @@ export class BoardView {
     this.options.onCue?.('capture');
     impact(this.scene, at.x, at.y, captured.hidden ? C.goldDim : C.cinnabar, {
       depth: this.pieceLayer.depth + 6,
+      sparks: 7,
+      spread: 44,
     });
     return view.spinAway().then(() => view.destroy());
   }
@@ -539,6 +546,7 @@ export class BoardView {
         view = this.spawn(board, piece.id, sq);
       }
       this.scene.tweens.killTweensOf(view);
+      view.resetPose();
       view.setPosition(local.x, local.y);
       // The engine still calls an unplayed piece `hidden` after the match is over; the board does not.
       const dimmed = this.over && piece.hidden;
@@ -551,7 +559,6 @@ export class BoardView {
       // on a visible square is exactly "came out of the fog". The endgame reveal (fogVisible === null)
       // is excluded — it has its own full-board reveal animation.
       const emerging = this.fogVisible !== null && !fogged && !view.visible;
-      view.setScale(1).setAngle(0);
       if (emerging) {
         view.setVisible(true).setAlpha(0);
         this.scene.tweens.add({
@@ -610,22 +617,24 @@ export class BoardView {
       const local = this.local(square);
       const occupied = this.viewOfSquare(square) !== undefined;
       const danger = target.danger === true;
+      // Empty squares get a pearl dot; a square holding a piece gets a ring around it instead.
       const dot = this.scene.add
-        .image(local.x, local.y, TEX.ring)
+        .image(local.x, local.y, occupied ? TEX.ring : TEX.legalDot)
         .setOrigin(0.5)
-        .setDisplaySize(PIECE_RADIUS * 1.2, PIECE_RADIUS * 1.2)
+        .setDisplaySize(
+          occupied ? PIECE_RADIUS * 2.16 : PIECE_RADIUS * 1.7,
+          occupied ? PIECE_RADIUS * 2.16 : PIECE_RADIUS * 1.7,
+        )
         .setTint(danger ? C.hintOwn : C.legal)
-        .setAlpha(0.85);
+        .setAlpha(0.95);
       this.targetLayer.add(dot);
       this.targets.push(dot);
-      // A piece standing on the target is marked with a ring around it, not a dot under it.
-      if (occupied) dot.setDisplaySize(PIECE_RADIUS * 2.1, PIECE_RADIUS * 2.1);
       const full = dot.scale;
       this.scene.tweens.add({
         targets: dot,
-        scale: { from: full, to: full * 1.3 },
-        alpha: { from: 0.9, to: 0.35 },
-        duration: 760,
+        scale: { from: full, to: full * 1.16 },
+        alpha: { from: 0.96, to: 0.58 },
+        duration: 820,
         yoyo: true,
         repeat: -1,
         ease: 'Sine.easeInOut',
@@ -866,6 +875,8 @@ export class BoardView {
 
   /** Highlights the general that is currently in check, or clears it. */
   setCheckSquare(square: number | null): void {
+    // Only a *new* check earns the alarm shake; the scene re-applies the same square on every sync.
+    const newlyChecked = square !== null && square !== this.checkSquare;
     this.checkSquare = square;
     this.scene.tweens.killTweensOf(this.checkGlow);
     if (square === null) {
@@ -875,11 +886,12 @@ export class BoardView {
     }
     const local = this.local(square);
     this.checkGlow.setPosition(local.x, local.y).setAlpha(0.9);
+    if (newlyChecked) this.viewOfSquare(square)?.alarmPulse();
     this.scene.tweens.add({
       targets: this.checkGlow,
-      alpha: { from: 0.95, to: 0.3 },
-      scale: { from: 1, to: 1.25 },
-      duration: 640,
+      alpha: { from: 0.95, to: 0.32 },
+      scale: { from: 1, to: 1.22 },
+      duration: 620,
       yoyo: true,
       repeat: -1,
       ease: 'Sine.easeInOut',
@@ -908,27 +920,56 @@ export class BoardView {
     const g = this.markGfx;
     g.clear();
 
+    // Last move: four quiet gilt corner brackets rather than a full box, so "from → to" reads at a
+    // glance without a second grid fighting the board's own lines.
     if (this.lastMove) {
       for (const square of [this.lastMove.from, this.lastMove.to]) {
         const local = this.local(square);
-        g.lineStyle(2, C.lastMove, 0.9);
-        g.strokeRect(local.x - CELL * 0.42, local.y - CELL * 0.42, CELL * 0.84, CELL * 0.84);
+        const r = CELL * 0.45;
+        const arm = 8;
+        g.lineStyle(2.2, C.gold, 0.72);
+        for (const sx of [-1, 1]) {
+          for (const sy of [-1, 1]) {
+            g.beginPath();
+            g.moveTo(local.x + sx * r, local.y + sy * (r - arm));
+            g.lineTo(local.x + sx * r, local.y + sy * r);
+            g.lineTo(local.x + sx * (r - arm), local.y + sy * r);
+            g.strokePath();
+          }
+        }
       }
     }
 
     if (this.selection !== null) {
       const local = this.local(this.selection);
-      g.lineStyle(2.5, C.select, 1);
+      // Dark seat under the gold ring, so it holds on pale wood as well as on dark.
+      g.lineStyle(4.6, C.inkDeep, 0.42);
       g.strokeCircle(local.x, local.y, PIECE_RADIUS + 3.5);
-      g.lineStyle(1, C.select, 0.45);
-      g.strokeCircle(local.x, local.y, PIECE_RADIUS + 6.5);
+      g.lineStyle(2.4, C.select, 1);
+      g.strokeCircle(local.x, local.y, PIECE_RADIUS + 3.5);
+      g.lineStyle(1, C.select, 0.4);
+      g.strokeCircle(local.x, local.y, PIECE_RADIUS + 6.4);
+      // Four small cardinal diamonds, like the fittings of a seal.
+      g.fillStyle(C.goldBright, 0.92);
+      for (let i = 0; i < 4; i++) {
+        const a = (i * Math.PI) / 2;
+        const dx = Math.cos(a) * (PIECE_RADIUS + 6.4);
+        const dy = Math.sin(a) * (PIECE_RADIUS + 6.4);
+        g.fillTriangle(local.x + dx, local.y + dy - 2.1, local.x + dx + 2.1, local.y + dy, local.x + dx, local.y + dy + 2.1);
+        g.fillTriangle(local.x + dx, local.y + dy - 2.1, local.x + dx - 2.1, local.y + dy, local.x + dx, local.y + dy + 2.1);
+      }
     }
 
     for (const square of this.legalTargets) {
       if (!this.viewOfSquare(square)) continue;
       const local = this.local(square);
-      g.lineStyle(2, this.dangerTargets.has(square) ? C.hintOwn : C.legal, 0.9);
-      g.strokeCircle(local.x, local.y, PIECE_RADIUS + 2.5);
+      const tint = this.dangerTargets.has(square) ? C.hintOwn : C.legal;
+      g.lineStyle(4.2, C.inkDeep, 0.4);
+      g.strokeCircle(local.x, local.y, PIECE_RADIUS + 2.6);
+      g.lineStyle(2.1, tint, 0.92);
+      g.strokeCircle(local.x, local.y, PIECE_RADIUS + 2.6);
+      g.lineStyle(0.9, tint, 0.36);
+      g.strokeCircle(local.x, local.y, PIECE_RADIUS + 5.4);
     }
 
     // 送将提示: a red X on every square where the selected piece would expose its own general. Drawn
@@ -937,7 +978,14 @@ export class BoardView {
     for (const square of this.sendsCheck) {
       const local = this.local(square);
       const arm = PIECE_RADIUS * 0.8;
-      g.lineStyle(2.5, C.check, 0.95);
+      g.lineStyle(5, C.backdrop, 0.55);
+      g.beginPath();
+      g.moveTo(local.x - arm, local.y - arm);
+      g.lineTo(local.x + arm, local.y + arm);
+      g.moveTo(local.x + arm, local.y - arm);
+      g.lineTo(local.x - arm, local.y + arm);
+      g.strokePath();
+      g.lineStyle(2.4, C.check, 0.96);
       g.beginPath();
       g.moveTo(local.x - arm, local.y - arm);
       g.lineTo(local.x + arm, local.y + arm);
@@ -948,143 +996,61 @@ export class BoardView {
 
     if (this.checkSquare !== null) {
       const local = this.local(this.checkSquare);
-      g.lineStyle(2, C.check, 0.9);
+      g.lineStyle(4.6, C.backdrop, 0.5);
       g.strokeCircle(local.x, local.y, PIECE_RADIUS + 4);
+      g.lineStyle(2.1, C.check, 0.95);
+      g.strokeCircle(local.x, local.y, PIECE_RADIUS + 4);
+      g.lineStyle(0.9, C.check, 0.4);
+      g.strokeCircle(local.x, local.y, PIECE_RADIUS + 7);
     }
   }
 }
 
 // -------------------------------------------------------------------------------------------------
-// Static board art
+// River labels
 // -------------------------------------------------------------------------------------------------
 
-/** The sandalwood panel: base fill, grain, and the double frame line of a real board. */
-function drawBoardPanel(g: Phaser.GameObjects.Graphics): void {
-  g.fillStyle(0x140c08, 1);
-  g.fillRoundedRect(0, 0, BOARD_WIDTH, BOARD_HEIGHT, 12);
-  g.fillStyle(C.wood, 1);
-  g.fillRoundedRect(4, 4, BOARD_WIDTH - 8, BOARD_HEIGHT - 8, 10);
-  g.fillStyle(C.woodLight, 0.26);
-  g.fillRoundedRect(8, 8, BOARD_WIDTH - 16, BOARD_HEIGHT - 16, 8);
-
-  // Grain: sine-wobbled horizontal strokes at varying opacity. Cheap, and it is the difference between
-  // a board and a brown rectangle.
-  for (let i = 0; i < 26; i++) {
-    const baseY = 10 + (i / 25) * (BOARD_HEIGHT - 20) + Math.sin(i * 2.7) * 5;
-    g.lineStyle(1, C.woodGrain, 0.05 + ((i * 37) % 9) / 70);
-    g.beginPath();
-    let started = false;
-    for (let x = 8; x <= BOARD_WIDTH - 8; x += 14) {
-      const y = baseY + Math.sin((x / BOARD_WIDTH) * Math.PI * 2.4 + i) * 2.6;
-      if (!started) {
-        g.moveTo(x, y);
-        started = true;
-      } else {
-        g.lineTo(x, y);
-      }
-    }
-    g.strokePath();
-  }
-
-  const inset = BOARD_MARGIN - 14;
-  g.lineStyle(2.4, C.goldDim, 0.72);
-  g.strokeRoundedRect(inset, inset, BOARD_WIDTH - inset * 2, BOARD_HEIGHT - inset * 2, 4);
-  g.lineStyle(1, C.goldDim, 0.38);
-  g.strokeRoundedRect(
-    inset + 4,
-    inset + 4,
-    BOARD_WIDTH - (inset + 4) * 2,
-    BOARD_HEIGHT - (inset + 4) * 2,
-    3,
-  );
-}
-
-/** The 9×10 grid, with the river gap and both palace diagonals. */
-function drawGrid(g: Phaser.GameObjects.Graphics): void {
-  const x0 = BOARD_MARGIN;
-  const y0 = BOARD_MARGIN;
-  const x1 = BOARD_MARGIN + 8 * CELL;
-  const y1 = BOARD_MARGIN + 9 * CELL;
-
-  g.lineStyle(1.4, C.boardLine, 0.88);
-  for (let rank = 0; rank < 10; rank++) {
-    g.lineBetween(x0, y0 + rank * CELL, x1, y0 + rank * CELL);
-  }
-  for (let file = 0; file < 9; file++) {
-    const x = x0 + file * CELL;
-    if (file === 0 || file === 8) {
-      g.lineBetween(x, y0, x, y1);
-    } else {
-      // The river is left open on the inner files, exactly as on a printed board.
-      g.lineBetween(x, y0, x, y0 + 4 * CELL);
-      g.lineBetween(x, y0 + 5 * CELL, x, y1);
-    }
-  }
-
-  g.lineStyle(1.2, C.boardLine, 0.7);
-  g.lineBetween(x0 + 3 * CELL, y0, x0 + 5 * CELL, y0 + 2 * CELL);
-  g.lineBetween(x0 + 5 * CELL, y0, x0 + 3 * CELL, y0 + 2 * CELL);
-  g.lineBetween(x0 + 3 * CELL, y0 + 7 * CELL, x0 + 5 * CELL, y0 + 9 * CELL);
-  g.lineBetween(x0 + 5 * CELL, y0 + 7 * CELL, x0 + 3 * CELL, y0 + 9 * CELL);
-
-  // The outer border is drawn twice, the way a wooden board is routed.
-  g.lineStyle(2.6, C.boardLine, 0.95);
-  g.strokeRect(x0 - 7, y0 - 7, 8 * CELL + 14, 9 * CELL + 14);
-  g.lineStyle(1, C.boardLine, 0.55);
-  g.strokeRect(x0 - 11, y0 - 11, 8 * CELL + 22, 9 * CELL + 22);
-}
-
-/** The corner brackets that mark the cannon and soldier points. */
-function drawMarks(g: Phaser.GameObjects.Graphics): void {
-  for (const square of MARKED_SQUARES) {
-    const file = fileOf(square);
-    const rank = rankOf(square);
-    const cx = BOARD_MARGIN + file * CELL;
-    const cy = BOARD_MARGIN + rank * CELL;
-    const gap = 5;
-    const arm = 7;
-    g.lineStyle(1.3, C.boardLine, 0.8);
-    for (const sx of [-1, 1]) {
-      for (const sy of [-1, 1]) {
-        // Skip brackets that would fall outside the board, on the leftmost and rightmost files.
-        if (file === 0 && sx < 0) continue;
-        if (file === 8 && sx > 0) continue;
-        const x = cx + sx * gap;
-        const y = cy + sy * gap;
-        g.beginPath();
-        g.moveTo(x, y + sy * arm);
-        g.lineTo(x, y);
-        g.lineTo(x + sx * arm, y);
-        g.strokePath();
-      }
-    }
-  }
-}
-
-/** 楚河 · 汉界, sitting in the river band. */
 /**
  * 楚河 · 汉界, sitting in the river band.
  *
- * The only part of the board art that is not symmetric under a 180° turn: the whole panel is a
- * rotation-invariant drawing (grid, palace diagonals, the cannon and soldier brackets all map onto
- * themselves) except for these two words, which are printed 楚河-left / 汉界-right on a real board and
- * so have to swap sides when the board is read from the other end. They stay the right way up, because
- * nobody wants to read 楚河 upside down.
+ * The only part of the board that is not symmetric under a 180° turn: the baked panel (grain, gilt
+ * frame, river wash, grid, palace diagonals, brackets) maps onto itself, while these two words are
+ * printed 楚河-left / 汉界-right on a real board and so have to swap sides when the board is read from
+ * the other end. They stay the right way up, because nobody wants to read 楚河 upside down.
+ *
+ * Each word is three stacked texts — a dark drop, a pale ink-wash underlight, then the ink — so it sits
+ * in the wash like brushwork instead of being typed flat on top of the wood.
  */
 function riverLabels(scene: Phaser.Scene, flipped = false): Phaser.GameObjects.GameObject[] {
   const y = BOARD_MARGIN + 4.5 * CELL;
-  const style = {
+  const base = {
     fontFamily: SERIF_STACK,
-    fontSize: '19px',
-    color: hex(C.boardLine),
+    fontSize: '20px',
     // The board is drawn by a camera zoomed to device resolution, so a glyph baked at 1× would be
     // magnified again on the way to the screen.
     resolution: BAKE_SCALE,
   };
   const left = flipped ? '汉 界' : '楚 河';
   const right = flipped ? '楚 河' : '汉 界';
-  return [
-    scene.add.text(BOARD_MARGIN + 2 * CELL, y, left, style).setOrigin(0.5).setAlpha(0.7),
-    scene.add.text(BOARD_MARGIN + 6 * CELL, y, right, style).setOrigin(0.5).setAlpha(0.7),
-  ];
+  const words: Phaser.GameObjects.Text[] = [];
+  for (const [x, text] of [
+    [BOARD_MARGIN + 2 * CELL, left],
+    [BOARD_MARGIN + 6 * CELL, right],
+  ] as const) {
+    words.push(
+      scene.add
+        .text(x, y - 1.1, text, { ...base, color: hex(C.lacquerDeep) })
+        .setOrigin(0.5)
+        .setAlpha(0.34),
+      scene.add
+        .text(x, y + 1.2, text, { ...base, color: hex(C.goldPale) })
+        .setOrigin(0.5)
+        .setAlpha(0.3),
+      scene.add
+        .text(x, y, text, { ...base, color: hex(C.boardLine) })
+        .setOrigin(0.5)
+        .setAlpha(0.88),
+    );
+  }
+  return words;
 }

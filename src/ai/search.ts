@@ -1,22 +1,42 @@
 /**
- * Negamax alpha-beta with iterative-deepening-style root ordering, a transposition table, killer and
- * history heuristics, and a quiescence search over captures.
+ * Negamax alpha-beta with PVS, per-world iterative deepening, a transposition table, killer and
+ * history heuristics, check extensions, and a quiescence search that understands checks.
  *
  * The search deliberately knows nothing about hidden information: it runs inside one *determinized
- * world* (see `pmc.ts`), where every face-down piece has been given a concrete identity. Legality is
- * world-independent — a face-down piece is moved by the square it stands on, which everyone can see —
- * so every world shares the same move list, and only the values differ.
+ * world* (see `engine.ts`), where every face-down piece has been given a concrete identity. Legality
+ * is world-independent — a face-down piece is moved by the square it stands on, which everyone can
+ * see — so every world shares the same move list, and only the values differ.
  *
  * 混斗 adds one thing to that world: the identity a face-down piece draws carries a **colour**, so
  * turning it over may hand it to the opponent (rule M4). Inside a world that is simply the truth, and
  * this file plays it out as such — {@link Searcher.generateLegal} filters with the real consequence,
  * which is why a line that hands the opponent a rook scores like the loss it is. The public move list
  * (`rules.legalMoves`) is deliberately more permissive; see `isKingSafeAfter`.
+ *
+ * ## What changed in 1.8 (all of it behaviour-preserving under the rules, all of it measurable)
+ *
+ * - **Fast legality filter.** At a node whose king is not attacked, a move can only expose the king if
+ *   it leaves/enters a line through the king (rook, cannon, facing kings) or vacates a horse leg /
+ *   elephant eye that was shielding the king. Everything else is legal without the
+ *   make / `isKingSafe` / unmake round-trip. Moves of a 暗子 in 混斗 are always verified in full,
+ *   because turning it over can change who it belongs to.
+ * - **PVS** at interior nodes and at the root, with a null-window scout before any full re-search.
+ * - **Iterative deepening per world**, so a world that runs out of budget still hands back its deepest
+ *   completed depth, and later iterations inherit a TT and move ordering from the earlier ones. The
+ *   engine only averages worlds that completed the *same* depth (see `engine.ts`).
+ * - **Quiescence that understands check.** When the side to move is in check at a leaf, standing pat
+ *   is not an option: all legal evasions are searched instead, and checkmate is scored as mate. In
+ *   ordinary positions a delta bound skips captures that cannot possibly raise alpha.
+ * - **Check extensions**, capped per line, but only for moves that pass a cheap geometric test for
+ *   "could this move give check at all?" (destination/source on the enemy king's lines, or landing
+ *   within a horse's reach of it). Fog mode has no checks (rule F4) and is left alone.
+ * - **Root bounds stay bounds.** `searchRoot` still flags every score that is an alpha-beta upper
+ *   bound (`bounds[i] = true`) exactly as 1.7.1 introduced; nothing in this file ever averages them.
  */
 
 import type { Board } from '../core/board';
 import { generateCaptures, generateMoves, isKingSafe } from '../core/moves';
-import { type Color, type Move, PIECE_VALUE, other } from '../core/types';
+import { type Color, type Move, PIECE_VALUE, other, ownHalf, sideOfSquare } from '../core/types';
 import { evaluateFor } from './evaluate';
 
 /** Score of being checkmated at ply 0. Mate distances are folded in so a faster mate always wins. */
@@ -24,6 +44,10 @@ export const MATE = 100000;
 const MATE_THRESHOLD = MATE - 1000;
 const INF = 1_000_000;
 const MAX_PLY = 48;
+/** Extensions allowed on one root-to-leaf line. */
+const MAX_EXTENSIONS = 4;
+/** Delta margin: a capture that cannot reach alpha even with this slack is not searched in quiescence. */
+const DELTA_MARGIN = 110;
 
 /**
  * How much worse than the best-so-far a root move may be and still get an exact score. The root raises
@@ -39,6 +63,23 @@ const moveTo = (code: number): number => code % 90;
 const FLAG_EXACT = 1;
 const FLAG_LOWER = 2;
 const FLAG_UPPER = 3;
+
+const DIAGONAL: readonly (readonly [number, number])[] = [
+  [-1, -1],
+  [-1, 1],
+  [1, -1],
+  [1, 1],
+];
+const HORSE: readonly (readonly [number, number])[] = [
+  [-1, -2],
+  [1, -2],
+  [-2, -1],
+  [2, -1],
+  [-2, 1],
+  [2, 1],
+  [-1, 2],
+  [1, 2],
+];
 
 function toTable(score: number, ply: number): number {
   if (score > MATE_THRESHOLD) return score + ply;
@@ -56,7 +97,8 @@ function fromTable(score: number, ply: number): number {
  * Fixed-size, depth-preferred transposition table.
  *
  * Cleared between worlds: the same position is worth different things depending on what the face-down
- * pieces turned out to be, so carrying entries across a re-sample would poison the search.
+ * pieces turned out to be, so carrying entries across a re-sample would poison the search. Within one
+ * world it is kept across the iterative-deepening passes, which is where the move-ordering payoff is.
  */
 class TranspositionTable {
   private static readonly SIZE = 1 << 16;
@@ -97,7 +139,7 @@ class TranspositionTable {
 }
 
 export interface SearchLimits {
-  /** Nominal depth of the shallowest search; the root starts here and deepens while budget remains. */
+  /** Target depth of each world; iterative deepening stops earlier when the budget runs out. */
   maxDepth: number;
   /** Hard ceiling on nodes for the whole decision, shared across worlds. */
   nodeBudget: number;
@@ -109,6 +151,24 @@ export interface SearcherStats {
   nodes: number;
   depthReached: number;
   aborted: boolean;
+}
+
+export interface RootScores {
+  scores: number[];
+  /** `true` when `scores[i]` is an alpha-beta **upper bound**, not the move's exact value. */
+  bounds: boolean[];
+}
+
+export interface WorldScores extends RootScores {
+  /** The deepest iteration that completed inside this world (1 = the shallowest full pass). */
+  depth: number;
+}
+
+export interface CandidateScores extends RootScores {
+  /** The deepest iteration that completed inside this world; equals the requested depth unless aborted. */
+  depth: number;
+  /** The candidate order the last completed iteration recommends for the next world. */
+  order: number[];
 }
 
 /**
@@ -135,6 +195,10 @@ export class Searcher {
    */
   private readonly movePool: Move[][] = Array.from({ length: MAX_PLY }, () => []);
   private readonly capturePool: Move[][] = Array.from({ length: MAX_PLY }, () => []);
+  /** Per-ply "vacating this square would expose the king to a horse/elephant" marks. */
+  private readonly shieldPool: Uint8Array[] = Array.from({ length: MAX_PLY }, () => new Uint8Array(90));
+  /** Reused by generateMoves — consumed before any recursive call. */
+  private readonly pseudoScratch: Move[] = [];
 
   constructor(limits: SearchLimits) {
     this.limits = limits;
@@ -192,17 +256,19 @@ export class Searcher {
     color: Color,
     moves: readonly Move[],
     order: readonly number[],
-  ): { scores: number[]; bounds: boolean[] } {
-    const scores = new Array<number>(moves.length).fill(-INF);
-    const bounds = new Array<boolean>(moves.length).fill(false);
+    depth: number = this.depth,
+  ): RootScores {
+    const total = moves.length;
+    const scores = new Array<number>(total).fill(-INF);
+    const bounds = new Array<boolean>(total).fill(false);
     const opponent = other(color);
     this.path.length = 0;
     this.path.push(board.key);
 
     let alpha = -INF;
+    let searched = 0;
     for (const index of order) {
       if (this.aborted) break;
-      const alphaBefore = alpha;
       const move = moves[index] as Move;
       const undo = board.makeMove(move.from, move.to);
       // 迷雾 吃王棋: a move that takes the general wins on the spot — the game ends at the first
@@ -211,31 +277,54 @@ export class Searcher {
       if (board.kingSq[color] < 0) {
         board.unmakeMove(undo);
         scores[index] = -MATE;
-        if (-MATE > alpha) alpha = -MATE;
+        searched += 1;
         continue;
       }
-      if (board.kingSq[other(color)] < 0) {
+      if (board.kingSq[opponent] < 0) {
         board.unmakeMove(undo);
         scores[index] = MATE;
         if (MATE > alpha) alpha = MATE;
+        searched += 1;
         continue;
       }
-      const value = -this.negamax(board, opponent, this.depth - 1, -INF, -alphaBefore + ROOT_SLACK, 1);
+
+      let value: number;
+      const ceiling = -alpha + ROOT_SLACK > INF ? INF : -alpha + ROOT_SLACK;
+      if (searched === 0) {
+        // First move of the iteration: full window on the low side, only the soft-slack ceiling.
+        value = -this.negamax(board, opponent, depth - 1, -INF, ceiling, 1, MAX_EXTENSIONS);
+      } else {
+        // Null-window scout against the slack ceiling: most root moves are provably worse than
+        // alpha − ROOT_SLACK and never need a full search at all.
+        const scout = -this.negamax(board, opponent, depth - 1, ceiling - 1, ceiling, 1, MAX_EXTENSIONS);
+        if (this.aborted) {
+          board.unmakeMove(undo);
+          break;
+        }
+        if (scout > alpha - ROOT_SLACK) {
+          // Close enough to matter: re-search with the exact-side window and flag a bound if it
+          // still cannot beat the slack ceiling.
+          value = -this.negamax(board, opponent, depth - 1, -INF, ceiling, 1, MAX_EXTENSIONS);
+        } else {
+          value = scout;
+        }
+      }
       board.unmakeMove(undo);
       if (this.aborted) break;
+      searched += 1;
       scores[index] = value;
       // The child searched with beta = −alphaBefore + ROOT_SLACK; a result that reached that beta is
       // a beta-cutoff — a lower bound on the child, hence an upper bound on this root move. Exactly
       // the moves the "small randomness" may pick from are the ones that stay within slack of the
       // best, and those are exactly the ones that come back exact.
-      bounds[index] = value <= alphaBefore - ROOT_SLACK;
+      bounds[index] = value <= alpha - ROOT_SLACK;
       if (value > alpha) alpha = value;
     }
 
     // Moves the budget never reached are ranked just behind everything that was searched, so an early
     // abort degrades the answer instead of producing garbage. They carry no exact value either.
     const fallback = alpha === -INF ? 0 : alpha - 400;
-    for (let i = 0; i < scores.length; i++) {
+    for (let i = 0; i < total; i++) {
       if (scores[i] === -INF) {
         scores[i] = fallback;
         bounds[i] = true;
@@ -245,17 +334,119 @@ export class Searcher {
     return { scores, bounds };
   }
 
-  /** Searches one world at the given depth and returns the per-move scores. */
+  /**
+   * Iterative deepening on one world: depth 1, 2, …, `depth`. Returns the deepest iteration that
+   * completed, its scores, and the root order that iteration suggests for the next world. If the
+   * budget runs out mid-iteration the previous completed iteration is returned (never a partial one).
+   */
   scoreWorld(
     board: Board,
     color: Color,
     moves: readonly Move[],
     order: readonly number[],
     depth: number,
-  ): { scores: number[]; bounds: boolean[] } {
-    this.depth = Math.max(1, Math.min(MAX_PLY - 2, depth));
-    this.depthReached = Math.max(this.depthReached, this.depth);
-    return this.searchRoot(board, color, moves, order);
+  ): WorldScores & { order: number[] } {
+    const maxDepth = Math.max(1, Math.min(MAX_PLY - 2, depth));
+    this.depth = maxDepth;
+    let rootOrder = [...order];
+    let best: RootScores | null = null;
+    let last: RootScores | null = null;
+    let bestDepth = 0;
+    for (let d = 1; d <= maxDepth; d++) {
+      const result = this.searchRoot(board, color, moves, rootOrder, d);
+      last = result;
+      if (this.aborted) break;
+      best = result;
+      bestDepth = d;
+      this.depthReached = Math.max(this.depthReached, d);
+      if (d < maxDepth) rootOrder = orderByScores(rootOrder, result.scores, result.bounds);
+    }
+    if (best === null) {
+      // Aborted inside the very first iteration: hand back what exists; the caller decides whether a
+      // partial world may be used (the engine only does so when it has nothing else). `last` is the
+      // aborted iteration's partially filled result (unsearched moves carry bounds).
+      return { ...(last as RootScores), depth: 0, order: rootOrder };
+    }
+    return { ...best, depth: bestDepth, order: orderByScores(rootOrder, best.scores, best.bounds) };
+  }
+
+  /**
+   * Full-window **exact** evaluation of a small, fixed candidate set in one world.
+   *
+   * Unlike {@link scoreWorld}, no root move here is ever cut against alpha: every candidate is searched
+   * with the complete window at every iteration, so its score is an unbiased estimate of that move's
+   * value in this world. That is more expensive per move, which is why the engine only passes the few
+   * candidates its cheap screening pass shortlisted. Iterative deepening (depth 1 … `depth`) supplies
+   * the move ordering and reuses the transposition table; only the deepest completed iteration is
+   * returned, and an aborted world carries `depth` below the request so the caller can discard it.
+   */
+  scoreCandidates(
+    board: Board,
+    color: Color,
+    moves: readonly Move[],
+    order: readonly number[],
+    depth: number,
+  ): CandidateScores {
+    const maxDepth = Math.max(1, Math.min(MAX_PLY - 2, depth));
+    this.depth = maxDepth;
+    let rootOrder = [...order];
+    let best: RootScores | null = null;
+    let last: RootScores | null = null;
+    let bestDepth = 0;
+    for (let d = 1; d <= maxDepth; d++) {
+      const result = this.searchRootExact(board, color, moves, rootOrder, d);
+      last = result;
+      if (this.aborted) break;
+      best = result;
+      bestDepth = d;
+      this.depthReached = Math.max(this.depthReached, d);
+      if (d < maxDepth) rootOrder = orderByScores(rootOrder, result.scores, result.bounds);
+    }
+    if (best === null) {
+      return { ...(last as RootScores), depth: 0, order: rootOrder };
+    }
+    return { ...best, depth: bestDepth, order: orderByScores(rootOrder, best.scores, best.bounds) };
+  }
+
+  /** Every root move searched with a full window; never produces a bound for a searched move. */
+  private searchRootExact(
+    board: Board,
+    color: Color,
+    moves: readonly Move[],
+    order: readonly number[],
+    depth: number,
+  ): RootScores {
+    const total = moves.length;
+    const scores = new Array<number>(total).fill(0);
+    const bounds = new Array<boolean>(total).fill(true);
+    const opponent = other(color);
+    this.path.length = 0;
+    this.path.push(board.key);
+    for (const index of order) {
+      if (this.aborted) break;
+      const move = moves[index] as Move;
+      const undo = board.makeMove(move.from, move.to);
+      // 迷雾 吃王棋 / 一骑讨: taking the general wins on the spot; a duel can kill the mover's own.
+      if (board.kingSq[color] < 0) {
+        board.unmakeMove(undo);
+        scores[index] = -MATE;
+        bounds[index] = false;
+        continue;
+      }
+      if (board.kingSq[opponent] < 0) {
+        board.unmakeMove(undo);
+        scores[index] = MATE;
+        bounds[index] = false;
+        continue;
+      }
+      const value = -this.negamax(board, opponent, depth - 1, -INF, INF, 1, MAX_EXTENSIONS);
+      board.unmakeMove(undo);
+      if (this.aborted) break;
+      scores[index] = value;
+      bounds[index] = false;
+    }
+    this.path.length = 0;
+    return { scores, bounds };
   }
 
   private negamax(
@@ -265,9 +456,12 @@ export class Searcher {
     alpha: number,
     beta: number,
     ply: number,
+    extLeft: number,
   ): number {
     this.nodes += 1;
     if (this.outOfBudget()) return 0;
+    // Keep pathological depth/extension combinations inside the per-ply scratch pools.
+    if (ply >= MAX_PLY - 1) return evaluateFor(board, color);
 
     // Repeating a position that already occurred on this line is a draw. Only every other ply can
     // repeat, because the side to move alternates.
@@ -279,7 +473,7 @@ export class Searcher {
     if (depth <= 0) return this.quiesce(board, color, alpha, beta, ply);
 
     const entry = this.tt.probe(key);
-    let ttMove = entry.move;
+    const ttMove = entry.move;
     if (entry.score !== null && entry.depth >= depth) {
       const score = fromTable(entry.score, ply);
       if (entry.flag === FLAG_EXACT) return score;
@@ -299,6 +493,11 @@ export class Searcher {
     const originalAlpha = alpha;
     let best = -INF;
     let bestMove = -1;
+    const fog = board.fog;
+    const enemyKing = board.kingSq[other(color)];
+    const ekx = enemyKing >= 0 ? enemyKing % 9 : -1;
+    const eky = enemyKing >= 0 ? (enemyKing / 9) | 0 : -1;
+    let searched = 0;
 
     for (const move of moves) {
       const victim = board.at(move.to);
@@ -316,9 +515,49 @@ export class Searcher {
         this.path.pop();
         return MATE - ply;
       }
-      const score = -this.negamax(board, other(color), depth - 1, -beta, -alpha, ply + 1);
+
+      let extend = 0;
+      if (!fog && extLeft > 0 && enemyKing >= 0) {
+        // Only a move that lands on / leaves the enemy king's lines, or lands within a horse's
+        // reach of it, can possibly give check. Everything else skips the attack test entirely.
+        const fx = move.from % 9;
+        const fy = (move.from / 9) | 0;
+        const tx = move.to % 9;
+        const ty = (move.to / 9) | 0;
+        if (
+          tx === ekx ||
+          ty === eky ||
+          fx === ekx ||
+          fy === eky ||
+          (Math.abs(tx - ekx) <= 2 && Math.abs(ty - eky) <= 2)
+        ) {
+          if (!isKingSafe(board, other(color))) extend = 1;
+        }
+      }
+
+      let score: number;
+      if (searched === 0) {
+        score = -this.negamax(board, other(color), depth - 1 + extend, -beta, -alpha, ply + 1, extLeft - extend);
+      } else {
+        // PVS: scout with a null window first; re-search in full only if the move improves alpha.
+        const scout = -this.negamax(
+          board,
+          other(color),
+          depth - 1 + extend,
+          -alpha - 1,
+          -alpha,
+          ply + 1,
+          extLeft - extend,
+        );
+        if (!this.aborted && scout > alpha && scout < beta) {
+          score = -this.negamax(board, other(color), depth - 1 + extend, -beta, -alpha, ply + 1, extLeft - extend);
+        } else {
+          score = scout;
+        }
+      }
       board.unmakeMove(undo);
       if (this.aborted) break;
+      searched += 1;
 
       if (score > best) {
         best = score;
@@ -342,8 +581,9 @@ export class Searcher {
     this.path.pop();
 
     if (!this.aborted) {
-      const flag =
-        best <= originalAlpha ? FLAG_UPPER : best >= beta ? FLAG_LOWER : FLAG_EXACT;
+      // With PVS a non-first move that failed low may only carry an upper bound; `best` is then an
+      // upper bound too, so the FLAG_UPPER entry is still a valid (if loose) table entry.
+      const flag = best <= originalAlpha ? FLAG_UPPER : best >= beta ? FLAG_LOWER : FLAG_EXACT;
       this.tt.store(key, depth, toTable(best, ply), flag, bestMove);
     }
     return best;
@@ -355,73 +595,228 @@ export class Searcher {
    * Without it the evaluation is fooled by every hanging piece. It also resolves the one thing an
    * alpha-beta over determinized worlds must not get wrong — a king being captured, which is scored as
    * mate rather than as a very good capture.
+   *
+   * When the side to move is **in check** (standard and mixed; fog has no checks, rule F4), standing
+   * pat is unsound: every legal evasion is searched instead, and no evasion at all is checkmate. This
+   * is what stops a horizon leaf from calmly evaluating a position in which the side to move is about
+   * to lose its general.
    */
   private quiesce(board: Board, color: Color, alpha: number, beta: number, ply: number): number {
     this.nodes += 1;
     if (this.outOfBudget()) return 0;
     if (ply >= MAX_PLY - 1) return evaluateFor(board, color);
 
-    const stand = evaluateFor(board, color);
-    if (stand >= beta) return beta;
-    if (stand > alpha) alpha = stand;
+    const fog = board.fog;
+    const inCheck = !fog && !isKingSafe(board, color);
+    let best: number;
+    let stand = -INF;
+    if (inCheck) {
+      best = -INF;
+    } else {
+      stand = evaluateFor(board, color);
+      if (stand >= beta) return beta;
+      if (stand > alpha) alpha = stand;
+      best = stand;
+    }
 
-    // Captures are generated pseudo-legally on purpose — the legality filter below is what makes it
-    // correct, and generating legal moves first would cost more than it saves.
     const scratch = this.capturePool[ply] as Move[];
-    scratch.length = 0;
-    generateCaptures(board, color, scratch);
-    if (scratch.length === 0) return alpha;
+    if (inCheck) {
+      // Evasions: every legal move, not just captures.
+      this.generateLegalInto(board, color, scratch, ply);
+      if (scratch.length === 0) return -MATE + ply;
+    } else {
+      scratch.length = 0;
+      // Captures are generated pseudo-legally on purpose — the legality filter below is what makes it
+      // correct, and generating legal moves first would cost more than it saves.
+      generateCaptures(board, color, scratch);
+      if (scratch.length === 0) return best;
+      scratch.sort((a, b) => captureScore(board, b) - captureScore(board, a));
+    }
 
-    scratch.sort((a, b) => captureScore(board, b) - captureScore(board, a));
+    const mixed = board.mixed;
+    const kingSq = board.kingSq[color];
+    const kx = kingSq >= 0 ? kingSq % 9 : -1;
+    const ky = kingSq >= 0 ? (kingSq / 9) | 0 : -1;
+    const blockers = inCheck ? null : (this.shieldPool[ply] as Uint8Array);
+    if (!inCheck) this.markShieldBlockers(board, color, this.shieldPool[ply] as Uint8Array);
 
     for (const move of scratch) {
+      let victimValue = 0;
+      if (!inCheck) {
+        const victim = board.at(move.to);
+        if (victim) {
+          if (victim.kind === 'K') {
+            // Capturing the enemy general: never prune, and the terminal branch below scores it.
+          } else {
+            victimValue = PIECE_VALUE[victim.kind];
+            if (stand + victimValue + DELTA_MARGIN < alpha) continue;
+          }
+        }
+      }
+      const movingPiece = board.at(move.from);
+      const hiddenMixed = mixed && movingPiece !== null && movingPiece.hidden;
       const undo = board.makeMove(move.from, move.to);
       // 迷雾 一骑讨 (rule F6): the capture target is the enemy king, but the duel may kill the
       // capturer instead — check whose general left the board before scoring the terminal.
       if (board.kingSq[color] < 0) {
         board.unmakeMove(undo);
-        return -MATE + ply + 1;
+        return -MATE + ply;
       }
-      // The opponent's king cannot legally be captured in a search that filters at every node, so this
-      // only fires when a shallow line let one through: treat it as the mate it is.
       if (board.kingSq[other(color)] < 0) {
         board.unmakeMove(undo);
-        return MATE - ply - 1;
+        return MATE - ply;
       }
-      // 迷雾 吃王棋: the capture may leave the capturer's own general exposed — that is legal now,
-      // and losing the general next move is the price the search has to see, not a filter to skip.
-      if (!board.fog && !isKingSafe(board, color)) {
-        board.unmakeMove(undo);
-        continue;
+      // Legality: only moves that leave / enter a king line, vacate a shield square, or turn over a
+      // 暗子 in 混斗 can change our own king's safety. Everything else skips the check.
+      if (!fog) {
+        let needCheck = inCheck || hiddenMixed || (blockers !== null && blockers[move.from] === 1);
+        if (!needCheck) {
+          const fx = move.from % 9;
+          const fy = (move.from / 9) | 0;
+          const tx = move.to % 9;
+          const ty = (move.to / 9) | 0;
+          needCheck = fx === kx || fy === ky || tx === kx || ty === ky;
+        }
+        // 迷雾 吃王棋: the capture may leave the capturer's own general exposed — that is legal now,
+        // and losing the general next move is the price the search has to see, not a filter to skip.
+        if (needCheck && !isKingSafe(board, color)) {
+          board.unmakeMove(undo);
+          continue;
+        }
       }
       const score = -this.quiesce(board, other(color), -beta, -alpha, ply + 1);
       board.unmakeMove(undo);
       if (this.aborted) return 0;
 
+      if (score > best) best = score;
       if (score >= beta) return beta;
       if (score > alpha) alpha = score;
     }
-    return alpha;
+    return best;
   }
 
   private generateLegal(board: Board, color: Color, ply: number): Move[] {
     const out = this.movePool[ply] as Move[];
+    this.generateLegalInto(board, color, out, ply);
+    return out;
+  }
+
+  /**
+   * Fills `out` with every move that leaves `color`'s king safe, using the fast path described at the
+   * top of the file. `ply` selects the per-ply shield-blocker scratch.
+   */
+  private generateLegalInto(board: Board, color: Color, out: Move[], ply: number): void {
     out.length = 0;
-    const pseudo = generateMoves(board, color, []);
+    this.pseudoScratch.length = 0;
+    const pseudo = generateMoves(board, color, this.pseudoScratch);
     // 迷雾 吃王棋 (rule F4): 送将合法 — the search inside a fogged world plays by the same rule as
     // the real board, so no king-safety filter. A general left hanging is captured and scores as
     // the mate it is (the king-capture terminals in this file).
     if (board.fog) {
       for (const move of pseudo) out.push(move);
-      return out;
+      return;
     }
+    // If the king is already attacked, every move needs the full make-and-verify treatment.
+    if (!isKingSafe(board, color)) {
+      for (const move of pseudo) {
+        const undo = board.makeMove(move.from, move.to);
+        const safe = isKingSafe(board, color);
+        board.unmakeMove(undo);
+        if (safe) out.push(move);
+      }
+      return;
+    }
+
+    const mixed = board.mixed;
+    const kingSq = board.kingSq[color];
+    const kx = kingSq % 9;
+    const ky = (kingSq / 9) | 0;
+    const blockers = this.shieldPool[ply] as Uint8Array;
+    this.markShieldBlockers(board, color, blockers);
+
     for (const move of pseudo) {
-      const undo = board.makeMove(move.from, move.to);
-      const safe = isKingSafe(board, color);
-      board.unmakeMove(undo);
-      if (safe) out.push(move);
+      const piece = board.squares[move.from];
+      if (mixed && piece !== null && piece !== undefined && piece.hidden) {
+        const undo = board.makeMove(move.from, move.to);
+        const safe = isKingSafe(board, color);
+        board.unmakeMove(undo);
+        if (safe) out.push(move);
+        continue;
+      }
+      if (blockers[move.from] === 1) {
+        const undo = board.makeMove(move.from, move.to);
+        const safe = isKingSafe(board, color);
+        board.unmakeMove(undo);
+        if (safe) out.push(move);
+        continue;
+      }
+      const fx = move.from % 9;
+      const fy = (move.from / 9) | 0;
+      const tx = move.to % 9;
+      const ty = (move.to / 9) | 0;
+      if (fx === kx || fy === ky || tx === kx || ty === ky) {
+        const undo = board.makeMove(move.from, move.to);
+        const safe = isKingSafe(board, color);
+        board.unmakeMove(undo);
+        if (safe) out.push(move);
+        continue;
+      }
+      out.push(move);
     }
-    return out;
+  }
+
+  /**
+   * Marks the squares whose occupant is currently blocking a horse leg or elephant eye between an
+   * enemy horse/elephant and our king. Moving such a piece away would expose the king even though
+   * the square is not on the king's rank or file; the fast legality path must verify those moves.
+   */
+  private markShieldBlockers(board: Board, color: Color, marks: Uint8Array): void {
+    marks.fill(0);
+    const king = board.kingSq[color];
+    if (king < 0) return;
+    const kx = king % 9;
+    const ky = (king / 9) | 0;
+    const enemy = other(color);
+    const mixed = board.mixed;
+    const squares = board.squares;
+
+    for (let h = 0; h < 8; h++) {
+      const off = HORSE[h] as readonly [number, number];
+      const ax = kx + off[0];
+      const ay = ky + off[1];
+      if (ax < 0 || ax > 8 || ay < 0 || ay > 9) continue;
+      const attackerSq = ay * 9 + ax;
+      const attacker = squares[attackerSq];
+      if (!attacker) continue;
+      const owner = mixed && attacker.hidden ? sideOfSquare(attackerSq) : attacker.color;
+      if (owner !== enemy) continue;
+      const kind = attacker.hidden ? attacker.homeKind : attacker.kind;
+      if (kind !== 'H') continue;
+      const dx = kx - ax;
+      const dy = ky - ay;
+      const legX = Math.abs(dx) === 2 ? ax + dx / 2 : ax;
+      const legY = Math.abs(dy) === 2 ? ay + dy / 2 : ay;
+      const legSq = legY * 9 + legX;
+      if (squares[legSq]) marks[legSq] = 1;
+    }
+
+    for (let d = 0; d < 4; d++) {
+      const off = DIAGONAL[d] as readonly [number, number];
+      const ax = kx + off[0] * 2;
+      const ay = ky + off[1] * 2;
+      if (ax < 0 || ax > 8 || ay < 0 || ay > 9) continue;
+      const attackerSq = ay * 9 + ax;
+      const attacker = squares[attackerSq];
+      if (!attacker) continue;
+      const owner = mixed && attacker.hidden ? sideOfSquare(attackerSq) : attacker.color;
+      if (owner !== enemy) continue;
+      const kind = attacker.hidden ? attacker.homeKind : attacker.kind;
+      if (kind !== 'E') continue;
+      // A hidden (classic) elephant cannot cross the river; a revealed roaming one can.
+      if (attacker.hidden && (!ownHalf(enemy, attackerSq) || !ownHalf(enemy, king))) continue;
+      const eyeSq = (ky + off[1]) * 9 + (kx + off[0]);
+      if (squares[eyeSq]) marks[eyeSq] = 1;
+    }
   }
 
   private orderMoves(board: Board, moves: Move[], ttMove: number, ply: number): void {
@@ -462,6 +857,16 @@ export class Searcher {
       scores[j + 1] = score;
     }
   }
+}
+
+/** Orders root indices best-first from one iteration's scores; bounds are pushed behind exact scores. */
+function orderByScores(order: readonly number[], scores: readonly number[], bounds: readonly boolean[]): number[] {
+  return [...order].sort((a, b) => {
+    const aBound = bounds[a] ? 1 : 0;
+    const bBound = bounds[b] ? 1 : 0;
+    if (aBound !== bBound) return aBound - bBound;
+    return (scores[b] as number) - (scores[a] as number);
+  });
 }
 
 function captureScore(board: Board, move: Move): number {

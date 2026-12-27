@@ -90,6 +90,22 @@ export const C = {
   fog: 0x93a8c2,
 
   /*
+   * 1.8 材质色：漆器墙面、木案、宣纸高光与鎏金渐变用的中间色。
+   *
+   * Kept next to the original five families rather than in the painters: a tone that shows up in
+   * more than one material (the warm paper light is used on ivory faces, the river band and the
+   * moon-gate sky) belongs in the palette, or the screens drift apart again.
+   */
+  lacquerDeep: 0x120c0b,
+  lacquerWall: 0x201512,
+  lacquerMid: 0x2b1b15,
+  woodSheen: 0xd9a35f,
+  paperLight: 0xfff6e2,
+  paperShade: 0xd2b27c,
+  goldPale: 0xf1dba4,
+  inkDeep: 0x1b120d,
+
+  /*
    * 吃子提示. Two colours with two meanings, and they are the opposite way round from what a chess
    * player might guess: red is *ours and in trouble*, green is *theirs and takeable*. Red has meant
    * "something is wrong on your side" everywhere else in this game (将军, 认输, the check glow) and the
@@ -123,4 +139,3 @@ export const SERIF_STACK = `"${FONT_FAMILY}", "Songti SC", "STSong", "Noto Serif
 
 /** Decorative large glyphs (楚河汉界, banners) use the same stack, larger. */
 export const TITLE_STACK = SERIF_STACK;
-

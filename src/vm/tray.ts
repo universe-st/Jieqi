@@ -61,6 +61,25 @@ export interface TrayOptions {
   revealHidden?: boolean;
 }
 
+/**
+ * 迷雾: the events whose result the player actually saw, for tray building.
+ *
+ * In every other mode the whole move list is public, so the list passes through unchanged. In 迷雾
+ * an AI move that ended outside the player's vision is as hidden as the piece it moved — showing
+ * its capture in a tray would reveal both that the capture happened and which piece was lost
+ * (the move log already drops the same rows). Once the match is over the record is public again —
+ * `revealAll` is the tray's twin of the end-of-match board reveal.
+ */
+export function visibleTrayEvents<T>(
+  events: readonly T[],
+  visiblePlies: readonly boolean[],
+  fog: boolean,
+  revealAll: boolean,
+): readonly T[] {
+  if (!fog || revealAll) return events;
+  return events.filter((_, index) => visiblePlies[index] === true);
+}
+
 export function trayChips(
   events: readonly MoveEvent[],
   viewer: Color,

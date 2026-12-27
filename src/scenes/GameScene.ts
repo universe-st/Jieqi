@@ -21,6 +21,7 @@ import {
   Image,
   List,
   Panel,
+  Rect,
   Row,
   Scroll,
   Spacer,
@@ -31,10 +32,11 @@ import {
 
 import { DIFFICULTY, analyse, chooseMoveAsync, type Difficulty, type ScoredMove } from '../ai';
 import { audioDirector, type AudioDirector } from '../audio/AudioDirector';
+import { haptics } from '../audio/haptics';
 import type { Board } from '../core/board';
 import { hangingSquares, landsHangingAs } from '../core/danger';
 import { generateMoves, isKingSafeAfter, isSquareAttacked } from '../core/moves';
-import { JieqiGame, type DuelInfo, type MoveEvent } from '../core/rules';
+import { JieqiGame, type DuelInfo, type GameResult, type MoveEvent } from '../core/rules';
 import { randomSeed } from '../core/rng';
 import {
   COLOR_NAME,
@@ -43,11 +45,19 @@ import {
   type GameMode,
   type Move,
   KIND_NAME,
+  MODE_NAME,
 } from '../core/types';
 import { foggedBoardFor, visibleSquares } from '../core/vision';
+import { installNativeBridge } from '../platform/native';
 import { BoardView, type BoardCue, type DangerMark } from '../ui/BoardView';
+import { drawGameBackdrop } from '../ui/backdrop';
 import { CircleButton } from '../ui/CircleButton';
-import { openDifficultyDialog, openModeHelpDialog, openVolumeDialog } from '../ui/dialogs';
+import {
+  openDifficultyDialog,
+  openModeHelpDialog,
+  openResultDialog,
+  openVolumeDialog,
+} from '../ui/dialogs';
 import { banner, petalFall, screenWash, withTimeout } from '../ui/fx';
 import { BOARD_HEIGHT, BOARD_WIDTH, C, DESIGN_WIDTH, HUD_TOP_HEIGHT } from '../ui/palette';
 import { applyRenderScale } from '../ui/render-scale';
@@ -55,15 +65,49 @@ import { CHIP_DISPLAY, TEX, buildTextures, chipTexture } from '../ui/textures';
 import { DIFFICULTY_LABEL, GameViewModel } from '../vm/GameViewModel';
 import { loadCaptureHint, loadDifficulty, saveCaptureHint, saveDifficulty } from '../vm/prefs';
 import { announceScreen } from './screen';
-import { captureLabel, mixedTrayChips, trayChips, type CapturedChip } from '../vm/tray';
+import {
+  captureLabel,
+  mixedTrayChips,
+  trayChips,
+  visibleTrayEvents,
+  type CapturedChip,
+} from '../vm/tray';
+import {
+  makeRecord,
+  newGameId,
+  outcomeFor,
+  recordMatch,
+  summarize,
+  type StatsSummary,
+} from '../vm/stats';
 
 /** What the draw screen hands the board. Absent when a scene is started directly (tests, backdoor). */
 export interface GameSceneData {
   /** The colour the player drew. Defaults to 红, which is also who moves first. */
   player?: Color;
-  /** 标准 or 混斗, chosen at the menu. Defaults to 标准. */
+  /** 标准 / 混斗 / 迷雾, chosen at the menu. Defaults to 标准. */
   mode?: GameMode;
 }
+
+/**
+ * Where one match is in its life:
+ *  - `playing`  — moves are being made (or the AI is thinking);
+ *  - `ending`   — the result is known, the banner + reveal are still playing;
+ *  - `result`   — the settlement panel is open (棋盘已静默，`settled` 为 true);
+ *  - `review`   — 复盘：结算面板关着，终局棋盘 / 棋谱可看，棋盘不可操作、不触发 AI 与音效;
+ *  - `leaving`  — fading out to 定先后 or the menu; further button presses are ignored.
+ */
+type MatchPhase = 'playing' | 'ending' | 'result' | 'review' | 'leaving';
+
+/**
+ * Height of the top HUD block in 1.8. The palette's `HUD_TOP_HEIGHT` (148) was sized for 30 px
+ * buttons; the 1.8 touch targets are 44+, so the top block is trimmed to 132 and the board simply
+ * follows its reserved slot (it is aligned to the slot's `appliedRect`, not to this constant).
+ */
+const TOP_BAR_HEIGHT = 132;
+/** Horizontal padding shared by the bottom HUD block and its thinking-progress bar. */
+const BOTTOM_PAD_X = 10;
+const PROGRESS_BAR_WIDTH = DESIGN_WIDTH - BOTTOM_PAD_X * 2;
 
 export class GameScene extends Phaser.Scene {
   readonly vm = new GameViewModel();
@@ -96,6 +140,31 @@ export class GameScene extends Phaser.Scene {
    */
   private visiblePlies: boolean[] = [];
 
+  // ---- 1.8: match lifecycle, local record, hint overlay, native bridge -------------------------
+  private phase: MatchPhase = 'playing';
+  /**
+   * Bumped whenever the current match is abandoned or replaced. Async work (a move animation, an AI
+   * search, an undo) captures it up front and bails at its next await when it no longer matches — so
+   * leaving the board mid-search, or re-dealing from the backdoor, can never let stale work write to
+   * the new match or touch a destroyed board.
+   */
+  private matchEpoch = 0;
+  /** True once this match has been written to the local record — the guarantee of "one game, one row". */
+  private recorded = false;
+  /** The record as it stood after this match was written (the result panel reads it back). */
+  private lastStats: StatsSummary | null = null;
+  private lastRecordSaved = false;
+  /** Guards 再来一局 / 返回菜单 / 新局 against a second tap while the scene is fading out. */
+  private leavingBoard = false;
+  /** Active-time clock: accumulated ms of earlier foreground segments + the segment start (0 = stopped). */
+  private clockAccumMs = 0;
+  private clockStartedAt = 0;
+  /** The gold hint arrow drawn above the board, and its pulse tween. */
+  private hintArrow: Phaser.GameObjects.Graphics | null = null;
+  private hintTween: Phaser.Tweens.Tween | null = null;
+  /** Cleanup for the native lifecycle bridge installed in `create()`. */
+  private detachBridge: (() => void) | null = null;
+
   constructor() {
     super('game');
   }
@@ -117,6 +186,16 @@ export class GameScene extends Phaser.Scene {
     this.lastRefusalAt = -Infinity;
     this.visiblePlies = [];
     this.fogVisible = new Set();
+    this.phase = 'playing';
+    this.matchEpoch += 1;
+    this.recorded = false;
+    this.lastStats = null;
+    this.lastRecordSaved = false;
+    this.leavingBoard = false;
+    this.clockAccumMs = 0;
+    this.clockStartedAt = 0;
+    this.hintArrow = null;
+    this.hintTween = null;
   }
 
   /** Queues the soundtrack. The board art needs no loading — it is baked from code in `create()`. */
@@ -133,6 +212,9 @@ export class GameScene extends Phaser.Scene {
     this.audio.setBgm('game');
     this.audio.start(this);
     this.cameras.main.setBackgroundColor(C.backdrop);
+    // 1.8 backdrop: lacquered desk, warm pool behind the board, corner 回纹 and slow gold motes.
+    // Added before the board / HUD so it sits behind them at depth -20.
+    drawGameBackdrop(this);
 
     // Placed properly once the HUD says where its slot ended up (see `alignBoard`), so it lines up on
     // a notched phone as well as on a desktop browser that reports no insets at all.
@@ -149,6 +231,18 @@ export class GameScene extends Phaser.Scene {
     this.events.on(Phaser.Scenes.Events.POST_UPDATE, this.alignBoard, this);
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
       this.events.off(Phaser.Scenes.Events.POST_UPDATE, this.alignBoard, this);
+      this.clearHintArrow();
+      this.detachBridge?.();
+      this.detachBridge = null;
+    });
+
+    // Android back / foreground lifecycle. Back is routed to the modal stack first (see handleBack):
+    // dialog → selection → review → exit confirmation, in that order.
+    this.detachBridge?.();
+    this.detachBridge = installNativeBridge({
+      onBack: () => this.handleBack(),
+      onPause: () => this.onAppPause(),
+      onResume: () => this.onAppResume(),
     });
 
     void this.startNewGame(randomSeed());
@@ -163,6 +257,7 @@ export class GameScene extends Phaser.Scene {
   private tap(run: () => void): () => void {
     return () => {
       this.audio.play('click');
+      haptics.pulse('light');
       run();
     };
   }
@@ -235,32 +330,32 @@ export class GameScene extends Phaser.Scene {
     Column(
       {
         width: 'fill',
-        height: HUD_TOP_HEIGHT,
-        gap: 6,
-        padding: { left: 12, right: 12, top: 8, bottom: 6 },
+        height: TOP_BAR_HEIGHT,
+        gap: 5,
+        padding: { left: 12, right: 12, top: 6, bottom: 5 },
       },
       () => {
-        Row({ width: 'fill', alignItems: 'center', gap: 8 }, () => {
+        Row({ width: 'fill', alignItems: 'center', gap: 6 }, () => {
           Text('揭 棋', { size: 'lg', name: 'title' });
-          // 混斗 changes what a 暗子 *is*, so the board says which game this is rather than leaving the
-          // player to work it out from a piece that walked over to the other side.
+          // 混斗 / 迷雾 change what a 暗子 *is* or what you can see, so the board says which game this
+          // is rather than leaving the player to work it out from the pieces.
           Text(() => vm.modeBadge.value, { size: 'xs', tone: 'muted', name: 'modeBadge' });
           Spacer({ flex: true });
-          Text(() => vm.thinkingText.value, {
-            size: 'sm',
-            tone: () => (vm.thinking.value ? 'warning' : 'muted'),
-            name: 'thinkingLabel',
-          });
+          // 难度 / 音量 stay one tap away; the difficulty button always shows the current level.
           Button(() => DIFFICULTY_LABEL[vm.difficulty.value], {
             size: 'sm',
-            variant: 'ghost',
+            variant: 'secondary',
+            width: 86,
             name: 'difficultyButton',
+            label: '难度设置',
             onClick: this.tap(() => this.openDifficultyDialog()),
           });
           Button(() => (this.audio.muted ? '静音' : '音量'), {
             size: 'sm',
-            variant: 'ghost',
+            variant: 'secondary',
+            width: 86,
             name: 'volumeButton',
+            label: '音量设置',
             onClick: this.tap(() => this.openVolumeDialog()),
           });
         });
@@ -269,29 +364,25 @@ export class GameScene extends Phaser.Scene {
           {
             variant: 'surface',
             radius: 10,
-            padding: { left: 10, right: 10, top: 6, bottom: 6 },
+            padding: { left: 10, right: 10, top: 3, bottom: 3 },
             width: 'fill',
             height: 'fill',
-            gap: 3,
+            gap: 2,
           },
           () => {
-            Row({ width: 'fill', alignItems: 'center', gap: 8 }, () => {
+            Row({ width: 'fill', alignItems: 'center', gap: 6 }, () => {
               // The avatar follows the drawn colour: the computer is 红 whenever the player is 黑.
               Image({
                 texture: () => (vm.ai.value === 'red' ? TEX.discRed : TEX.discBlack),
-                width: 26,
-                height: 26,
+                width: 24,
+                height: 24,
                 name: 'aiAvatar',
               });
               Text(() => vm.aiName.value, { size: 'md', name: 'aiName' });
               Spacer({ flex: true });
               Text(() => vm.aiTrayLabel.value, { size: 'xs', tone: 'muted' });
             });
-            this.trayStrip(
-              () => vm.aiTray.value,
-              'aiTray',
-              '被电脑吃掉的棋子会摆在这里',
-            );
+            this.trayStrip(() => vm.aiTray.value, 'aiTray', '暂无吃子');
           },
         );
       },
@@ -303,24 +394,66 @@ export class GameScene extends Phaser.Scene {
       {
         width: 'fill',
         height: 'fill',
-        gap: 6,
-        padding: { left: 12, right: 12, top: 6, bottom: 8 },
+        gap: 4,
+        padding: { left: BOTTOM_PAD_X, right: BOTTOM_PAD_X, top: 3, bottom: 5 },
       },
       () => {
+        // ---- turn / thinking banner with visible progress --------------------------------------
+        Column({ width: 'fill', gap: 2, name: 'turnBanner' }, () => {
+          Row({ width: 'fill', alignItems: 'center', gap: 6 }, () => {
+            Text(() => (vm.thinking.value ? '◐' : vm.finished.value ? '◆' : '●'), {
+              size: 'xs',
+              tone: () => (vm.thinking.value ? 'warning' : vm.finished.value ? 'muted' : 'success'),
+              name: 'turnDot',
+            });
+            Text(() => vm.turnHeadline.value, {
+              size: 'sm',
+              tone: () => (vm.thinking.value ? 'warning' : vm.finished.value ? 'muted' : 'success'),
+              name: 'turnHeadline',
+            });
+            Spacer({ flex: true });
+            // 思考中 42% / 红方行棋 / 对局结束 — the percentage lives here, beside the bar it describes.
+            Text(() => vm.thinkingText.value, {
+              size: 'xs',
+              tone: () => (vm.thinking.value ? 'warning' : 'muted'),
+              name: 'thinkingLabel',
+            });
+          });
+          Row({ width: 'fill', height: 6, gap: 0, alignItems: 'center' }, () => {
+            // The fill follows `thinkingProgress` while the computer searches. When it is the player's
+            // turn the bar is full and jade (something is expected of *you*); when the match is over
+            // it is a dim gold. Widths are reactive layout slots — no per-frame redraw code.
+            Rect({
+              width: () => {
+                const fraction = vm.thinking.value
+                  ? Math.min(1, Math.max(0, vm.thinkingProgress.value))
+                  : 1;
+                return Math.max(vm.thinking.value ? 6 : 0, Math.round(PROGRESS_BAR_WIDTH * fraction));
+              },
+              height: 6,
+              color: C.gold,
+              alpha: 0.95,
+              name: 'thinkingProgressFill',
+            });
+            Rect({ height: 6, grow: 1, color: C.woodDeep, alpha: 0.85, name: 'thinkingProgressTrack' });
+          });
+        });
+
+        // ---- the player's panel: identity, tray, status line -----------------------------------
         Panel(
           {
             variant: 'surfaceAlt',
             radius: 10,
-            padding: { left: 10, right: 10, top: 6, bottom: 6 },
+            padding: { left: 10, right: 10, top: 3, bottom: 4 },
             width: 'fill',
-            gap: 3,
+            gap: 1,
           },
           () => {
-            Row({ width: 'fill', alignItems: 'center', gap: 8 }, () => {
+            Row({ width: 'fill', alignItems: 'center', gap: 6 }, () => {
               Image({
                 texture: () => (vm.player.value === 'red' ? TEX.discRed : TEX.discBlack),
-                width: 26,
-                height: 26,
+                width: 24,
+                height: 24,
                 name: 'playerAvatar',
               });
               Text(() => vm.playerName.value, { size: 'md', name: 'playerName' });
@@ -328,51 +461,79 @@ export class GameScene extends Phaser.Scene {
               Spacer({ flex: true });
               Text(() => vm.playerTrayLabel.value, { size: 'xs', tone: 'muted' });
             });
-            this.trayStrip(() => vm.playerTray.value, 'playerTray', '你吃掉的棋子会摆在这里');
-            Text(() => vm.status.value, { size: 'sm', tone: 'muted', name: 'statusLabel' });
+            this.trayStrip(() => vm.playerTray.value, 'playerTray', '暂无吃子');
+            // Two lines are reserved so a long refusal / hint line never shifts the log panel below.
+            Text(() => vm.status.value, {
+              size: 'sm',
+              tone: 'muted',
+              name: 'statusLabel',
+              maxLines: 2,
+              ellipsis: true,
+              height: 38,
+            });
           },
         );
 
-        Row({ width: 'fill', gap: 5 }, () => {
+        // ---- action row: ≥44 px targets; in review the left group becomes 「查看结算」 ------------
+        Row({ width: 'fill', gap: 5, alignItems: 'center' }, () => {
           Button('悔棋', {
             variant: 'secondary',
             size: 'sm',
-            width: 60,
+            height: 46,
+            grow: 1,
             name: 'undoButton',
+            // 复盘态：这三枚已不可用，让位给整行的「查看结算」，不再留三块灰按钮占位。
+            visible: () => !vm.reviewing.value,
             disabled: () => !vm.canUndo.value,
             onClick: this.tap(() => void this.undo()),
           });
           Button('提示', {
             variant: 'secondary',
             size: 'sm',
-            width: 60,
+            height: 46,
+            grow: 1,
             name: 'hintButton',
+            visible: () => !vm.reviewing.value,
             disabled: () => !vm.canAct.value,
             onClick: this.tap(() => void this.showHint()),
           });
           Button('认输', {
             variant: 'danger',
             size: 'sm',
-            width: 60,
+            height: 46,
+            grow: 1,
             name: 'resignButton',
+            visible: () => !vm.reviewing.value,
             disabled: () => vm.finished.value,
             onClick: this.tap(() => this.confirm('认输', '确定要认输吗？', () => this.resign())),
           });
-          Spacer({ flex: true });
+          // 复盘态入口：关上结算面板之后回来看终局棋盘；一键重新打开结算。
+          Button('查看结算', {
+            variant: 'primary',
+            size: 'sm',
+            height: 46,
+            grow: 1,
+            name: 'resultButton',
+            label: '查看结算',
+            visible: () => vm.reviewing.value,
+            onClick: this.tap(() => this.openResult()),
+          });
+          Spacer({ width: 4 });
           // 玩法介绍 — one tap from the board in every mode: the ？ explains the current mode's rules.
           // A circle base (not a ghost glyph) so it reads as one of the action buttons in this row.
           CircleButton('？', {
             size: 'sm',
-            width: 32,
-            height: 32,
+            width: 46,
+            height: 46,
             name: 'helpButton',
             label: '玩法介绍',
             onClick: this.tap(() => this.openModeHelp()),
           });
           Button('菜单', {
-            variant: 'ghost',
+            variant: 'secondary',
             size: 'sm',
-            width: 60,
+            height: 46,
+            width: 62,
             name: 'menuButton',
             onClick: this.tap(() =>
               this.confirm('回到菜单', '当前对局将结束，回到开始界面。', () => this.backToMenu()),
@@ -381,7 +542,8 @@ export class GameScene extends Phaser.Scene {
           Button('新局', {
             variant: 'primary',
             size: 'sm',
-            width: 60,
+            height: 46,
+            width: 62,
             name: 'newGameButton',
             onClick: this.tap(() =>
               // Says which game is being re-dealt: 新局 keeps the mode, so a player who wants to go
@@ -395,11 +557,12 @@ export class GameScene extends Phaser.Scene {
           });
         });
 
+        // ---- move log: round numbers, colour tags, latest move highlighted ----------------------
         Panel(
           {
             variant: 'surface',
             radius: 10,
-            padding: { left: 8, right: 8, top: 4, bottom: 4 },
+            padding: { left: 8, right: 8, top: 3, bottom: 3 },
             width: 'fill',
             height: 'fill',
           },
@@ -419,14 +582,33 @@ export class GameScene extends Phaser.Scene {
                   overscan: 4,
                   empty: () => {
                     Row({ width: 'fill', height: 26, alignItems: 'center' }, () => {
-                      Text('棋谱', { size: 'xs', tone: 'muted' });
+                      Text('棋谱 · 落子后会按回合记录在这里', { size: 'xs', tone: 'muted' });
                     });
                   },
                 },
                 (row) => {
-                  Row({ width: 'fill', height: 24, alignItems: 'center', gap: 6 }, () => {
-                    Text(`${row.index}.`, { size: 'xs', tone: 'muted', width: 30 });
-                    Text(row.notation, { size: 'sm', tone: row.color === 'red' ? 'default' : 'muted' });
+                  const round = Math.ceil(row.index / 2);
+                  Row({ width: 'fill', height: 24, alignItems: 'center', gap: 4 }, () => {
+                    Text(row.color === 'red' ? `${round}.` : '', {
+                      size: 'xs',
+                      tone: 'muted',
+                      width: 26,
+                      align: 'right',
+                    });
+                    Text(row.color === 'red' ? '红' : '黑', {
+                      size: 'xs',
+                      tone: row.color === 'red' ? 'danger' : 'muted',
+                      width: 18,
+                    });
+                    Text(row.notation, {
+                      size: 'sm',
+                      tone: () =>
+                        row.index === vm.latestPly.value
+                          ? 'warning'
+                          : row.color === 'red'
+                            ? 'default'
+                            : 'muted',
+                    });
                   });
                 },
               );
@@ -448,6 +630,25 @@ export class GameScene extends Phaser.Scene {
    * discovers later: with the player on 将 there is nobody else to make the first move.
    */
   async startNewGame(seed: number): Promise<void> {
+    // Phaser reuses the scene and the backdoor can call this while a result / confirm layer is open:
+    // drop every layer, reset the match phase and start a fresh clock at the deal.
+    this.closeModals();
+    this.matchEpoch += 1;
+    this.phase = 'playing';
+    this.recorded = false;
+    this.lastStats = null;
+    this.lastRecordSaved = false;
+    this.leavingBoard = false;
+    this.vm.reviewing.value = false;
+    this.clearHintArrow();
+    this.startClock();
+    // A previous async flow (AI search / animation) may have been abandoned by this re-deal: its
+    // finally block sees a stale epoch and skips, so the lock is cleared here instead.
+    this.busyDepth = 0;
+    this.vm.busy.value = false;
+    this.vm.thinking.value = false;
+    this.vm.thinkingProgress.value = 0;
+    this.board.setLocked(false);
     this.enter();
     try {
       this.jieqi = JieqiGame.create({ seed, mode: this.vm.mode.value });
@@ -598,13 +799,17 @@ export class GameScene extends Phaser.Scene {
    * side, and `mixed` is what picks which reading is meant.
    */
   private trayOf(key: Color, mixed: boolean): CapturedChip[] {
+    const over = this.jieqi.result !== null;
     const options = {
       // 对局结束，暗子的身份不再需要保密：摊开的棋盘上已经写着它们是什么了（见 BoardView.revealHidden）。
-      revealHidden: this.jieqi.result !== null,
+      revealHidden: over,
     };
+    // 迷雾里没被看见的 AI 着法，连“它吃了子”这件事也不能进托盘——否则吃子数会跟着雾里的动作跳，
+    // 等于借托盘把雾下的落点和吃子事实说出去。终局揭晓后整套记录才公开。
+    const events = visibleTrayEvents(this.jieqi.moveEvents, this.visiblePlies, this.fogMode, over);
     return mixed
-      ? mixedTrayChips(this.jieqi.moveEvents, this.player, key, options)
-      : trayChips(this.jieqi.moveEvents, this.player, key, options);
+      ? mixedTrayChips(events, this.player, key, options)
+      : trayChips(events, this.player, key, options);
   }
 
   /** The colour the draw handed the player. */
@@ -662,6 +867,8 @@ export class GameScene extends Phaser.Scene {
     // turns out to be (rule M2) — and the engine would refuse the move anyway, which would read as a
     // dead piece rather than as the mode working.
     if (piece && this.jieqi.board.ownerAt(square) === this.player) {
+      this.clearHintArrow();
+      haptics.pulse('selection');
       this.selected = square;
       this.legalForSelected = this.jieqi
         .legalMoves(this.player)
@@ -715,6 +922,7 @@ export class GameScene extends Phaser.Scene {
   }
 
   private clearSelection(): void {
+    this.clearHintArrow();
     this.selected = null;
     this.legalForSelected = [];
     this.sendsCheck = new Set();
@@ -754,6 +962,7 @@ export class GameScene extends Phaser.Scene {
   /** Plays a move and then, if the game has not ended, lets the AI answer. */
   async play(move: Move, byPlayer: boolean): Promise<void> {
     if (this.jieqi.result) return;
+    const epoch = this.matchEpoch;
     // 禁止立即吃将 (混斗). Refused here, by name, ahead of the repetition guard — a tap that would take
     // the general with the piece the last move just handed over.
     if (this.jieqi.wouldEatGeneral(move)) {
@@ -782,18 +991,25 @@ export class GameScene extends Phaser.Scene {
       } else {
         await withTimeout(this.board.playMove(this.jieqi.board, event));
       }
+      // 对局可能已在动画期间被放弃或替换（返回菜单、摆局）：陈旧动画不得继续写 HUD / 开结算。
+      if (this.isStale(epoch)) return;
       this.afterMove(event);
       if (await this.finishIfOver()) return;
       if (this.jieqi.sideToMove === this.ai) await this.runAi();
     } catch (error) {
+      if (this.isStale(epoch)) return;
       // A dropped move must never wedge the game: reconcile and let the player try again.
       this.applyFog();
       this.board.reconcile(this.jieqi.board);
       this.vm.status.value = byPlayer ? '这一步走不了，请另选一步' : '对手走子异常';
       throw error;
     } finally {
-      this.refreshDanger();
-      this.leave();
+      // A stale flow belongs to a match that has been left or replaced: its busy counter is reset by
+      // that path (startNewGame / resetAfterProbe / init), so it must not decrement the new match's.
+      if (!this.isStale(epoch)) {
+        this.refreshDanger();
+        this.leave();
+      }
     }
   }
 
@@ -809,6 +1025,7 @@ export class GameScene extends Phaser.Scene {
     const now = this.time.now;
     if (now - this.lastRefusalAt < 900) return;
     this.lastRefusalAt = now;
+    haptics.pulse('warning');
     this.audio.play('omen');
     void banner(this, '移动会送将', '请另选一步', C.check, { holdMs: 760 });
   }
@@ -834,6 +1051,7 @@ export class GameScene extends Phaser.Scene {
     const now = this.time.now;
     if (now - this.lastRefusalAt < 900) return;
     this.lastRefusalAt = now;
+    haptics.pulse('warning');
     this.audio.play('omen');
     void banner(this, '禁止循环追棋', '局面重复 · 请另选一步', C.danger, { holdMs: 760 });
   }
@@ -855,6 +1073,7 @@ export class GameScene extends Phaser.Scene {
     const now = this.time.now;
     if (now - this.lastRefusalAt < 900) return;
     this.lastRefusalAt = now;
+    haptics.pulse('warning');
     this.audio.play('omen');
     void banner(this, '禁止立即吃将', '请先解将 · 另选一步', C.check, { holdMs: 760 });
   }
@@ -883,6 +1102,8 @@ export class GameScene extends Phaser.Scene {
   }
 
   private afterMove(event: MoveEvent): void {
+    // 触觉反馈：落子轻、吃子中；将军在 announceCheck 里另给更重的一下。一骑讨的胜负由结算统一反馈。
+    if (!event.duel) haptics.pulse(event.captured ? 'medium' : 'light');
     // 迷雾 一骑讨 (rule F6): the duel's animation already told the whole story — the reveal showed
     // the file, the charge showed who fell. The status line closes it; nothing else needs announcing
     // (a duel always ends the game, so the victory/defeat banner follows immediately).
@@ -974,6 +1195,7 @@ export class GameScene extends Phaser.Scene {
     const loser = COLOR_NAME[event.color];
     this.vm.status.value = `${loser}翻出的棋子归对方所有，反被将军！`;
     if (this.jieqi.result) return;
+    haptics.pulse('heavy');
     this.audio.play('check');
     screenWash(this, C.check, 0.18);
     const mine = event.color === this.player;
@@ -998,6 +1220,7 @@ export class GameScene extends Phaser.Scene {
     this.board.setCheckSquare(visible && kingSquare >= 0 ? kingSquare : null);
     if (!visible) return;
     this.vm.status.value = `${side === 'red' ? '红方' : '黑方'}被将军！`;
+    haptics.pulse('heavy');
     this.audio.play('check');
     screenWash(this, C.check, 0.18);
     // Who is being told to answer: the player, or the computer that just put them in check.
@@ -1005,10 +1228,26 @@ export class GameScene extends Phaser.Scene {
     void banner(this, '将 军', mine ? '请解将' : '电脑将军', C.check, { holdMs: 620 });
   }
 
-  /** Shows the endgame banner if the game is over. Returns true when it is. */
+  /**
+   * Shows the endgame banner, reveals the hidden pieces, writes the local record once and opens the
+   * settlement panel. Returns true when the game is over.
+   *
+   * Idempotent: play / runAi / resign can all reach here, and a second entry while the banner, the
+   * settlement panel or review is up must not replay the music, reveal again or double-record the match.
+   */
   private async finishIfOver(): Promise<boolean> {
     const result = this.jieqi.result;
     if (!result) return false;
+    if (!this.sys.isActive()) return true;
+    if (
+      this.phase === 'ending' ||
+      this.phase === 'result' ||
+      this.phase === 'review' ||
+      this.phase === 'leaving'
+    ) {
+      return true;
+    }
+    this.phase = 'ending';
     this.clearSelection();
     this.clearDanger();
     this.board.setCheckSquare(null);
@@ -1033,19 +1272,322 @@ export class GameScene extends Phaser.Scene {
       colour,
       { holdMs: 1500 },
     );
+    if (this.isLeaving() || !this.sys.isActive()) return true;
     // 对局结束，棋盘不再是秘密。Deliberately *after* the banner rather than under it: the reveal is the
     // second beat of the ending — the result first, then what was actually on the board all along. The
     // status line says so, because dimmed pieces with no explanation read as a rendering fault. In 迷雾
     // the fog lifts in the same breath: the whole board — every piece, every flip — becomes the record.
-    this.board.revealHidden(this.jieqi.board);
+    // Let the flip wave finish in view first — the reveal is the payoff of the ending, not something
+    // that should happen unseen behind the settlement scrim. Once it lands, the board is at rest and
+    // the result sheet opens on a fully readable final position.
+    await this.board.revealHidden(this.jieqi.board);
+    if (this.phase !== 'ending' || !this.sys.isActive()) return true;
     this.board.setFog(null);
     this.vm.status.value = `${result.text} · 所有暗子已翻开`;
+
+    // 本地战绩：终局揭示完成后写一次（认输 / 和棋 / 所有终局都经过这里）。复盘与再次打开结算只读。
+    this.recordResult(result);
+    haptics.pulse(result.winner === null ? 'light' : playerWon ? 'success' : 'error');
+    // 结算面板。翻开动画已收尾，调用方的 finally 会立刻释放 busy，因此面板打开时 `settled` 为 true。
+    if (this.sys.isActive()) this.openResult();
     return true;
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 1.8: native lifecycle, settlement, review, local record, hint arrow
+  // ---------------------------------------------------------------------------------------------
+
+  /** True once the board is fading out to 定先后 or the menu. */
+  private isLeaving(): boolean {
+    return this.phase === 'leaving';
+  }
+
+  /**
+   * Android hardware back, also reachable from the native bridge's `onBack`.
+   *
+   * Order of refusal, highest first:
+   *  1. any dialog open → close the top one (closing the settlement panel lands in review);
+   *  2. banner/reveal still playing, or already leaving → swallow;
+   *  3. review → reopen the settlement panel;
+   *  4. a piece selected → cancel the selection (the same as tapping empty board);
+   *  5. mid-match → ask 「退出对局」 before leaving.
+   * Always consumed on the board: Back never dumps the player straight out of a running game.
+   */
+  private handleBack(): boolean {
+    if (this.mvvm.modal.depth > 0) {
+      const wasResult = this.phase === 'result';
+      this.mvvm.modal.closeTop();
+      if (wasResult) this.enterReview();
+      return true;
+    }
+    if (this.phase === 'ending' || this.phase === 'leaving') return true;
+    if (this.phase === 'review' || this.phase === 'result') {
+      this.openResult();
+      return true;
+    }
+    if (this.selected !== null || this.legalForSelected.length > 0) {
+      this.clearSelection();
+      this.vm.status.value = '已取消选择 · 请重新选子';
+      haptics.pulse('light');
+      return true;
+    }
+    // `force` lets Back open this dialog while the computer is thinking (an ordinary HUD tap stays
+    // blocked while the board is locked). Leaving bumps the match epoch, so the in-flight search is
+    // discarded instead of landing on a match that no longer exists.
+    this.confirm('退出对局', '当前对局将结束，回到开始界面。', () => this.backToMenu(), true);
+    return true;
+  }
+
+  private onAppPause(): void {
+    this.pauseClock();
+    this.audio.pause();
+  }
+
+  private onAppResume(): void {
+    this.resumeClock();
+    this.audio.resume();
+  }
+
+  /** Active-time clock — starts at the deal, pauses while the app is in the background. */
+  private startClock(): void {
+    this.clockAccumMs = 0;
+    this.clockStartedAt = Date.now();
+  }
+
+  private pauseClock(): void {
+    if (this.clockStartedAt <= 0) return;
+    this.clockAccumMs += Math.max(0, Date.now() - this.clockStartedAt);
+    this.clockStartedAt = 0;
+  }
+
+  private resumeClock(): void {
+    if (this.recorded || this.clockStartedAt > 0) return;
+    if (this.phase === 'result' || this.phase === 'review' || this.phase === 'leaving') return;
+    this.clockStartedAt = Date.now();
+  }
+
+  private stopClock(): void {
+    this.pauseClock();
+  }
+
+  /** Active foreground time since the deal, in ms. */
+  private elapsedMs(): number {
+    const live = this.clockStartedAt > 0 ? Math.max(0, Date.now() - this.clockStartedAt) : 0;
+    return Math.max(0, this.clockAccumMs + live);
+  }
+
+  /** True when work started under an older match epoch must stop (left, re-dealt, or probed away). */
+  private isStale(epoch: number): boolean {
+    return epoch !== this.matchEpoch || this.phase === 'leaving' || !this.sys.isActive();
+  }
+
+  /** Closes every modal layer on this scene (before re-deals and before leaving the board). */
+  private closeModals(): void {
+    if (this.mvvm && this.mvvm.modal.depth > 0) this.mvvm.modal.closeAll();
+  }
+
+  /** Public capture counts by capturer — public information at the end of any match. */
+  private captureCounts(): { player: number; ai: number } {
+    let player = 0;
+    let ai = 0;
+    for (const event of this.jieqi.moveEvents) {
+      if (!event.captured) continue;
+      // 混斗里吃到的可能是己方颜色的子，所以按“谁吃的”计数，而不是按被吃子的颜色。
+      if (event.color === this.player) player += 1;
+      else ai += 1;
+    }
+    return { player, ai };
+  }
+
+  /** Writes this match to the local record exactly once (idempotent via {@link recorded}). */
+  private recordResult(result: GameResult): void {
+    if (this.recorded) return;
+    this.recorded = true;
+    const at = Date.now();
+    const durationMs = this.elapsedMs();
+    this.stopClock();
+    const record = makeRecord({
+      id: newGameId(at),
+      at,
+      mode: this.vm.mode.value,
+      difficulty: this.vm.difficulty.value,
+      outcome: outcomeFor(result.winner, this.player),
+      plies: this.jieqi.ply,
+      captures: this.captureCounts(),
+      durationMs,
+    });
+    const { history, saved } = recordMatch(record);
+    this.lastRecordSaved = saved;
+    this.lastStats = summarize(history);
+  }
+
+  /**
+   * 结算面板 — opens the settlement dialog over the finished match.
+   *
+   * Opening it puts the scene in `result` (reviewing off); 复盘 / `dismissResult()` / Back return to
+   * `review`, where the board and move log stay visible and `resultButton` is the way back here.
+   * Neither this method nor review mode runs the AI, plays a move cue or writes another record.
+   */
+  openResult(): boolean {
+    const result = this.jieqi?.result;
+    if (!result || this.phase === 'leaving') return false;
+    if (this.mvvm.modal.depth > 0) return false;
+    const outcome = outcomeFor(result.winner, this.player);
+    const stats = this.lastStats ?? summarize([]);
+    const recordLine = this.lastRecordSaved
+      ? `已记入本地战绩：共 ${stats.total} 场 · ${stats.wins}胜 ${stats.losses}负 ${stats.draws}和`
+      : '本局未写入本地战绩（本地存储不可用），不影响继续对局';
+    const win = outcome === 'win';
+    const draw = outcome === 'draw';
+    this.vm.reviewing.value = false;
+    this.phase = 'result';
+    openResultDialog(
+      this.mvvm,
+      {
+        outcome,
+        headline: draw ? '和 棋' : win ? '胜' : '负',
+        reason: result.text,
+        modeLabel: MODE_NAME[this.vm.mode.value],
+        difficultyLabel: DIFFICULTY_LABEL[this.vm.difficulty.value],
+        plies: this.jieqi.ply,
+        durationMs: this.elapsedMs(),
+        captures: this.captureCounts(),
+        recordLine,
+        streakLine: `当前连胜 ${stats.currentStreak} · 最长连胜 ${stats.bestStreak}`,
+      },
+      {
+        onAgain: () => {
+          if (this.phase === 'leaving') return;
+          this.phase = 'leaving';
+          this.redraw();
+        },
+        onReplay: () => this.enterReview(),
+        onMenu: () => {
+          if (this.phase === 'leaving') return;
+          this.phase = 'leaving';
+          this.backToMenu();
+        },
+        onDismiss: () => {
+          // Scrim click / Escape / modal back: same destination as 复盘查看.
+          if (this.phase === 'result') this.enterReview();
+        },
+      },
+    );
+    return true;
+  }
+
+  /**
+   * Closes the settlement panel into 复盘 — the programmatic twin of pressing `resultReplay`.
+   * Returns whether a settlement layer was closed. Used by the acceptance backdoor's `dismissResult()`.
+   */
+  dismissResult(): boolean {
+    if (this.phase !== 'result') return false;
+    this.closeModals();
+    this.enterReview();
+    return true;
+  }
+
+  /** 复盘：close the settlement panel, keep the revealed final board + move log; board stays locked. */
+  private enterReview(): void {
+    if (this.phase === 'leaving' || !this.jieqi?.result) return;
+    this.phase = 'review';
+    this.vm.reviewing.value = true;
+    this.clearHintArrow();
+    this.vm.status.value = `${this.jieqi.result.text} · 复盘查看中 · 所有暗子已翻开`;
+  }
+
+  /**
+   * Backdoor probe hook: after `setPosition` replaced the board, return the scene to a clean playing
+   * state so the next move / resign / back press behaves like one from a freshly started match.
+   */
+  resetAfterProbe(): void {
+    this.closeModals();
+    this.matchEpoch += 1;
+    this.phase = 'playing';
+    this.recorded = false;
+    this.lastStats = null;
+    this.lastRecordSaved = false;
+    this.leavingBoard = false;
+    this.vm.reviewing.value = false;
+    this.clearHintArrow();
+    this.startClock();
+    // Any flow that was awaiting an animation when the probe replaced the position is now stale.
+    this.busyDepth = 0;
+    this.vm.busy.value = false;
+    this.vm.thinking.value = false;
+    this.vm.thinkingProgress.value = 0;
+    this.board.setLocked(false);
+  }
+
+  /**
+   * Draws the hint arrow above the board: a gold shaft from the suggested piece to its destination,
+   * with a dark under-stroke so it stays legible over wood and pieces alike. In 迷雾 the arrow is only
+   * drawn when both ends are in the player's current vision — a hint must never point into the fog.
+   */
+  private drawHintArrow(from: number, to: number): void {
+    this.clearHintArrow();
+    if (this.fogMode && (!this.fogVisible.has(from) || !this.fogVisible.has(to))) return;
+    const a = this.board.squareToScene(from);
+    const b = this.board.squareToScene(to);
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    if (!Number.isFinite(len) || len < 8) return;
+    const ux = dx / len;
+    const uy = dy / len;
+    const startX = a.x + ux * 20;
+    const startY = a.y + uy * 20;
+    const tipX = b.x - ux * 6;
+    const tipY = b.y - uy * 6;
+    const head = Math.min(18, Math.max(10, len * 0.34));
+    const baseX = tipX - ux * head;
+    const baseY = tipY - uy * head;
+    const wingX = uy * (head * 0.62);
+    const wingY = -ux * (head * 0.62);
+    const g = this.add.graphics();
+    g.setDepth(80);
+    // Dark under-stroke first, then the gold arrow on top.
+    g.lineStyle(9, C.backdrop, 0.5);
+    g.lineBetween(startX, startY, baseX, baseY);
+    g.fillStyle(C.backdrop, 0.5);
+    g.fillTriangle(
+      tipX + ux * 3,
+      tipY + uy * 3,
+      baseX + wingX,
+      baseY + wingY,
+      baseX - wingX,
+      baseY - wingY,
+    );
+    g.lineStyle(4.5, C.select, 0.95);
+    g.lineBetween(startX, startY, baseX, baseY);
+    g.fillStyle(C.select, 0.98);
+    g.fillTriangle(tipX, tipY, baseX + wingX, baseY + wingY, baseX - wingX, baseY - wingY);
+    g.lineStyle(3, C.select, 0.8);
+    g.strokeCircle(a.x, a.y, 23);
+    this.hintArrow = g;
+    this.hintTween = this.tweens.add({
+      targets: g,
+      alpha: { from: 0.68, to: 1 },
+      duration: 520,
+      yoyo: true,
+      repeat: -1,
+      ease: 'Sine.easeInOut',
+    });
+  }
+
+  private clearHintArrow(): void {
+    this.hintTween?.remove();
+    this.hintTween = null;
+    if (this.hintArrow) {
+      this.hintArrow.destroy();
+      this.hintArrow = null;
+    }
   }
 
   /** One AI turn: sample worlds (yielding between them), pick a move, play it. */
   private async runAi(): Promise<void> {
     if (this.jieqi.result || this.jieqi.sideToMove !== this.ai) return;
+    const epoch = this.matchEpoch;
     this.enter();
     this.clearDanger();
     this.vm.thinking.value = true;
@@ -1058,6 +1600,8 @@ export class GameScene extends Phaser.Scene {
           this.vm.thinkingProgress.value = total === 0 ? 1 : done / total;
         },
       );
+      // 搜索期间对局已被放弃、替换或认输：丢弃这次结果，不再碰棋盘 / HUD。
+      if (this.isStale(epoch) || this.jieqi.result) return;
       // `null` means the AI's fogged view offers nothing at all — a dead position rather than a move
       // to force through.
       if (!decision) {
@@ -1089,13 +1633,16 @@ export class GameScene extends Phaser.Scene {
       } else {
         await withTimeout(this.board.playMove(this.jieqi.board, event));
       }
+      if (this.isStale(epoch)) return;
       this.afterMove(event);
       await this.finishIfOver();
     } finally {
-      this.vm.thinking.value = false;
-      this.vm.thinkingProgress.value = 0;
-      this.refreshDanger();
-      this.leave();
+      if (!this.isStale(epoch)) {
+        this.vm.thinking.value = false;
+        this.vm.thinkingProgress.value = 0;
+        this.refreshDanger();
+        this.leave();
+      }
     }
   }
 
@@ -1167,11 +1714,23 @@ export class GameScene extends Phaser.Scene {
 
   /** Fades out and hands the screen to `key`, stopping this scene. */
   private leaveBoard(key: 'start' | 'draw'): void {
+    // 重复点击防抖：淡出期间第二次「再来一局 / 返回菜单 / 新局」不得再排一次场景切换。
+    if (this.leavingBoard) return;
+    this.leavingBoard = true;
+    this.matchEpoch += 1;
+    this.phase = 'leaving';
+    this.stopClock();
+    this.clearHintArrow();
+    // Drop any open layer first: the settlement panel may still be up when the backdoor calls this.
+    // `phase` is already `leaving`, so the result panel's onClose cannot bounce us into review.
+    this.closeModals();
     this.audio.play('click');
+    haptics.pulse('light');
     this.cameras.main.fadeOut(280, 0, 0, 0);
     this.cameras.main.once(Phaser.Cameras.Scene2D.Events.FADE_OUT_COMPLETE, () => {
       // 新局 redraws the colour but not the rules: the mode is a decision about the game, and coming
-      // back through 定先后 should not quietly change it back to 标准. 菜单 → 开始游戏 asks again.
+      // back through 定先后 should not quietly change it back to 标准. 菜单 → 开始对局 picks the mode
+      // on the start screen again.
       this.scene.start(key, key === 'draw' ? { mode: this.vm.mode.value } : undefined);
     });
   }
@@ -1179,6 +1738,7 @@ export class GameScene extends Phaser.Scene {
   /** Takes back the player's last move together with the AI's reply. */
   async undo(): Promise<void> {
     if (this.locked || this.jieqi.result || this.jieqi.ply === 0) return;
+    const epoch = this.matchEpoch;
     this.enter();
     this.clearDanger();
     let toAi = false;
@@ -1193,6 +1753,7 @@ export class GameScene extends Phaser.Scene {
         // Each undone ply forfeits its visibility record, so the log agrees with the replayed board.
         this.visiblePlies.pop();
         await withTimeout(this.board.playUndo(this.jieqi.board, event));
+        if (this.isStale(epoch)) return;
       }
       // 迷雾: fog first, then reconcile — the piece views' visibility is applied against the fog of
       // the position we are rewinding *to*, not the one we just left.
@@ -1213,10 +1774,12 @@ export class GameScene extends Phaser.Scene {
       // would otherwise sit in front of a board that is waiting for nobody.
       toAi = !this.jieqi.result && this.jieqi.sideToMove === this.ai;
     } finally {
-      this.refreshDanger();
-      this.leave();
+      if (!this.isStale(epoch)) {
+        this.refreshDanger();
+        this.leave();
+      }
     }
-    if (toAi) await this.runAi();
+    if (toAi && !this.isStale(epoch)) await this.runAi();
   }
 
   /** Asks the engine for a suggestion and flashes it on the board. */
@@ -1224,33 +1787,50 @@ export class GameScene extends Phaser.Scene {
     if (this.locked || this.jieqi.result || this.jieqi.sideToMove !== this.player) return [];
     this.enter();
     try {
-      this.vm.status.value = '正在计算…';
+      this.vm.status.value = '正在计算提示…';
       const candidates = analyse(this.jieqi, {
         difficulty: 'normal',
         seed: randomSeed(),
         nodeBudget: 90_000,
       });
-      // 迷雾: never suggest a move whose destination the player cannot see — the notation would name
-      // the very square the mist is hiding.
+      // 迷雾: never suggest a move whose destination the player cannot see — the arrow, the selection
+      // and the notation would all name the very square the mist is hiding.
       const best = this.fogMode
         ? candidates.find((candidate) => this.fogVisible.has(candidate.move.to))
         : candidates[0];
-      if (!best) return [];
+      if (!best) {
+        this.vm.status.value = '当前没有可以提示的着法';
+        return [];
+      }
+      this.clearHintArrow();
       this.board.setSelection(best.move.from);
       this.board.setLegalTargets([{ square: best.move.to }]);
+      // 场景层提示箭头：从建议棋子指向落点（迷雾下只在两端都在视野内时才画）。
+      this.drawHintArrow(best.move.from, best.move.to);
       this.selected = best.move.from;
       this.legalForSelected = this.jieqi
         .legalMoves(this.player)
         .filter((move) => move.from === best.move.from);
-      this.vm.status.value = `建议：${best.notation}（评分 ${Math.round(best.score)}）`;
+      // 玩家友好措辞：引擎分只是“形势评估”，不是确定的胜率。
+      this.vm.status.value = `提示：${best.notation} · 形势评估 ${this.hintEvaluation(best.score)}（仅供参考，非胜率）`;
+      haptics.pulse('selection');
       return candidates;
     } finally {
       this.leave();
     }
   }
 
+  /** Turns an engine centipawn score into words that do not pretend to be a win percentage. */
+  private hintEvaluation(score: number): string {
+    if (!Number.isFinite(score)) return '—';
+    if (score >= 50_000) return '胜势';
+    if (score <= -50_000) return '劣势';
+    const rounded = Math.round(score);
+    return `${rounded > 0 ? '+' : ''}${rounded}`;
+  }
+
   resign(): void {
-    if (this.jieqi.result) return;
+    if (this.jieqi.result || this.phase === 'leaving') return;
     this.enter();
     this.jieqi.resign(this.player);
     this.clearSelection();
@@ -1271,17 +1851,18 @@ export class GameScene extends Phaser.Scene {
   }
 
   /** A yes/no dialog, built with the DSL and hosted by the plugin's modal stack. */
-  private confirm(title: string, body: string, onYes: () => void): void {
-    if (this.locked) return;
+  private confirm(title: string, body: string, onYes: () => void, force = false): void {
+    if ((!force && this.locked) || this.phase === 'leaving') return;
     this.mvvm.modal.open(
       () => {
-        Panel({ variant: 'surface', radius: 12, padding: 16, width: 300, gap: 12 }, () => {
-          Text(title, { size: 'lg' });
-          Text(body, { size: 'sm', tone: 'muted' });
-          Row({ gap: 8, justifyContent: 'end', width: 'fill' }, () => {
+        Panel({ variant: 'surface', radius: 12, padding: 16, width: 316, gap: 12 }, () => {
+          Text(title, { size: 'lg', name: 'confirmTitle' });
+          Text(body, { size: 'sm', tone: 'muted', wrap: true, name: 'confirmBody' });
+          Row({ gap: 8, justifyContent: 'end', width: 'fill', alignItems: 'center' }, () => {
             Button('取消', {
               variant: 'ghost',
               size: 'sm',
+              width: 104,
               // Named so an acceptance run can press them with a real mouse click, like every other
               // control in the game.
               name: 'confirmCancel',
@@ -1290,6 +1871,7 @@ export class GameScene extends Phaser.Scene {
             Button('确定', {
               variant: 'primary',
               size: 'sm',
+              width: 104,
               name: 'confirmOk',
               onClick: this.tap(() => {
                 this.mvvm.modal.closeTop();
@@ -1328,6 +1910,26 @@ export class GameScene extends Phaser.Scene {
 
   get isBusy(): boolean {
     return this.locked || this.vm.thinking.value;
+  }
+
+  /** Where the match is in its life — what the acceptance backdoor's `resultState()` reports. */
+  get matchPhase(): MatchPhase {
+    return this.phase;
+  }
+
+  /** True while the finished board is being inspected with the settlement panel closed (复盘). */
+  get isReviewing(): boolean {
+    return this.phase === 'review';
+  }
+
+  /** True while the gold hint arrow is drawn above the board. */
+  get hintArrowVisible(): boolean {
+    return this.hintArrow !== null;
+  }
+
+  /** True once this match has been written to the local record (diagnostic). */
+  get hasRecordedResult(): boolean {
+    return this.recorded;
   }
 
   get selection(): number | null {
