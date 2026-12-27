@@ -15,6 +15,7 @@ import { computed, ref } from '@phaser-mvvm/core';
 import type { Difficulty } from '../ai';
 import type { GameResult } from '../core/rules';
 import { FIRST_MOVER, COLOR_NAME, MODE_NAME, other, type Color, type GameMode } from '../core/types';
+import type { LinkKind } from '../net/transport';
 import type { ReplayPerspective } from './replay';
 import type { CapturedChip } from './tray';
 
@@ -47,6 +48,11 @@ export class GameViewModel {
   readonly difficulty = ref<Difficulty>('normal');
   /** 标准 or 混斗 — chosen at 开始游戏 and fixed for the match. */
   readonly mode = ref<GameMode>('standard');
+  /** 联机对局：对手是另一台设备上的玩家，没有难度 / 悔棋 / 提示，文案说「对手」而不是「电脑」。 */
+  readonly online = ref(false);
+  readonly linkKind = ref<LinkKind | null>(null);
+  /** 客机已提交着法、正在等房主确认；界面保持锁定。 */
+  readonly awaitingHost = ref(false);
   /**
    * 吃子提示 — mark the pieces that can be taken for free (our own in red, the opponent's in green).
    *
@@ -93,7 +99,12 @@ export class GameViewModel {
   readonly turnLabel = computed(() => (this.turn.value === 'red' ? '红方行棋' : '黑方行棋'));
   /** Who the two panels are about. Colour-dependent, because the player's colour is drawn, not fixed. */
   readonly playerName = computed(() => `你 · ${COLOR_NAME[this.player.value]}`);
-  readonly aiName = computed(() => `电脑 · ${COLOR_NAME[this.ai.value]}`);
+  readonly opponentName = computed(() => (this.online.value ? '对手' : '电脑'));
+  readonly aiName = computed(() => `${this.opponentName.value} · ${COLOR_NAME[this.ai.value]}`);
+  readonly onlineLabel = computed(() => {
+    if (!this.online.value) return '';
+    return this.linkKind.value === 'bluetooth' ? '蓝牙联机' : '局域网联机';
+  });
   /** 先行 / 后行, from the player's point of view. */
   readonly seatLabel = computed(() =>
     this.player.value === FIRST_MOVER ? '先行' : '后行',
@@ -118,7 +129,7 @@ export class GameViewModel {
   );
   readonly finished = computed(() => this.result.value !== null);
   readonly canUndo = computed(
-    () => !this.busy.value && this.moves.value.length > 0 && !this.finished.value,
+    () => !this.online.value && !this.busy.value && this.moves.value.length > 0 && !this.finished.value,
   );
   /** The player may act when it is their turn and nothing is animating. */
   readonly canAct = computed(
@@ -153,7 +164,9 @@ export class GameViewModel {
   readonly turnHeadline = computed(() => {
     if (this.thinking.value) return '电脑思考中';
     if (this.finished.value) return '对局结束';
-    return this.turn.value === this.player.value ? '轮到你落子' : '等待电脑行棋';
+    if (this.turn.value === this.player.value) return '轮到你落子';
+    if (this.online.value) return this.awaitingHost.value ? '等待房主确认' : '等待对方行棋';
+    return '等待电脑行棋';
   });
   readonly thinkingText = computed(() =>
     this.thinking.value
@@ -162,12 +175,21 @@ export class GameViewModel {
         ? '复盘查看中'
         : this.finished.value
           ? ''
-          : this.turnLabel.value,
+          : this.online.value && this.awaitingHost.value
+            ? '等待确认中'
+            : this.turnLabel.value,
   );
 
   /** Sets the drawn colour. Called before the board is dealt, so nothing has to be rebuilt. */
   setPlayer(color: Color): void {
     this.player.value = color;
+  }
+
+  /** Switches the ViewModel's wording between the AI opponent and a remote one (pass null to clear). */
+  setOnline(link: LinkKind | null): void {
+    this.online.value = link !== null;
+    this.linkKind.value = link;
+    if (link === null) this.awaitingHost.value = false;
   }
 
   /**
@@ -179,6 +201,7 @@ export class GameViewModel {
    */
   private turnNotice(): string {
     if (this.turn.value === this.player.value) return `${COLOR_NAME[this.turn.value]}先行，请落子`;
+    if (this.online.value) return `等待对手执${this.turn.value === 'red' ? '红' : '黑'}方先行…`;
     return `电脑执${COLOR_NAME[this.turn.value]}先行…`;
   }
 
@@ -193,6 +216,7 @@ export class GameViewModel {
     this.result.value = null;
     this.hint.value = '';
     this.busy.value = false;
+    this.awaitingHost.value = false;
     this.reviewing.value = false;
     this.resetReplay();
   }

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plugin xmlns="http://apache.org/cordova/ns/plugins/1.0"
+        xmlns:android="http://schemas.android.com/apk/res/android"
+        id="jieqi-link"
+        version="1.0.0">
+    <name>JieqiLink</name>
+    <description>LAN (TCP + UDP discovery) and Bluetooth Classic RFCOMM transport for JieQi.</description>
+    <license>MIT</license>
+
+    <js-module src="www/jieqi-link.js" name="jieqiLink">
+        <clobbers target="cordova.plugins.jieqiLink" />
+    </js-module>
+
+    <platform name="android">
+        <config-file target="res/xml/config.xml" parent="/*">
+            <feature name="JieqiLink">
+                <param name="android-package" value="com.jieqi.link.JieqiLinkPlugin" />
+            </feature>
+        </config-file>
+
+        <!-- LAN (TCP + UDP discovery) -->
+        <config-file target="AndroidManifest.xml" parent="/manifest">
+            <uses-permission android:name="android.permission.INTERNET" />
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+        </config-file>
+
+        <!--
+          Bluetooth Classic. Android 12+ (API 31+) uses the runtime NEARBY_DEVICES permissions:
+          CONNECT lists bonded devices and opens RFCOMM sockets; ADVERTISE makes this device
+          discoverable for pairing. The legacy install-time permissions are capped at API 30.
+          SCAN is deliberately not requested: JieQi only talks to already-paired devices.
+        -->
+        <config-file target="AndroidManifest.xml" parent="/manifest">
+            <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+            <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+            <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+            <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+        </config-file>
+
+        <config-file target="AndroidManifest.xml" parent="/manifest">
+            <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+        </config-file>
+
+        <source-file src="src/android/com/jieqi/link/LineConnection.java" target-dir="src/com/jieqi/link" />
+        <source-file src="src/android/com/jieqi/link/JieqiLinkPlugin.java" target-dir="src/com/jieqi/link" />
+    </platform>
+</plugin>

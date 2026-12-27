@@ -41,6 +41,8 @@ import type { DrawScene } from '../scenes/DrawScene';
 import type { GameScene } from '../scenes/GameScene';
 import type { StartScene } from '../scenes/StartScene';
 import { currentScreen, type ScreenName as Screen } from '../scenes/screen';
+import type { LobbySnapshot, OnlineLobbyScene } from '../scenes/OnlineLobbyScene';
+import { APP_VERSION } from '../app-version';
 import { loadDifficulty, loadMode } from '../vm/prefs';
 import {
   loadHistory,
@@ -136,6 +138,16 @@ export interface BackdoorState {
   /** True while the gold hint arrow is drawn above the board. */
   hintArrow: boolean;
   errors: number;
+  /** 联机对局信息；人机对局或不在棋盘时为 null。 */
+  online: {
+    role: 'host' | 'guest';
+    link: 'lan' | 'bluetooth';
+    myColor: Color;
+    mode: GameMode;
+    verification: 'pending' | 'host' | 'ok' | 'failed' | 'skipped';
+    peerPresent: boolean;
+    awaitingHost: boolean;
+  } | null;
 }
 
 export interface Backdoor {
@@ -159,6 +171,8 @@ export interface Backdoor {
   redraw(): Promise<void>;
   /** The draw as it stands, or `null` when that screen is not up. */
   draw(): DrawState | null;
+  /** 联机大厅状态，或不在大厅时为 null。 */
+  lobby(): LobbySnapshot | null;
   /** The level the menu / the board is set to. */
   difficulty(): Difficulty;
   setDifficulty(value: Difficulty): void;
@@ -367,6 +381,9 @@ export function installBackdoor(game: Phaser.Game): Backdoor {
   const startScene = (): StartScene | null =>
     screen() === 'start' ? sceneByKey<StartScene>('start') : null;
 
+  const lobbyScene = (): OnlineLobbyScene | null =>
+    screen() === 'lobby' ? sceneByKey<OnlineLobbyScene>('lobby') : null;
+
   /** The match, or `null` while it is still booting. */
   const match = (): JieqiGame | null => gameScene()?.engine ?? null;
 
@@ -463,7 +480,7 @@ export function installBackdoor(game: Phaser.Game): Backdoor {
   };
 
   const api: Backdoor = {
-    version: '1.9.0',
+    version: APP_VERSION,
 
     screen,
 
@@ -497,9 +514,11 @@ export function installBackdoor(game: Phaser.Game): Backdoor {
           reviewing: false,
           hintArrow: false,
           errors: errors.length,
+          online: null,
         };
       }
       const board = engine.board;
+      const online = s.onlineMatch;
       return {
         screen: 'game',
         seed: engine.seed,
@@ -534,7 +553,22 @@ export function installBackdoor(game: Phaser.Game): Backdoor {
         reviewing: s.isReviewing,
         hintArrow: s.hintArrowVisible,
         errors: errors.length,
+        online: online
+          ? {
+              role: online.role,
+              link: online.link,
+              myColor: online.myColor,
+              mode: online.mode,
+              verification: online.verification,
+              peerPresent: online.peerPresent,
+              awaitingHost: s.vm.awaitingHost.value,
+            }
+          : null,
       };
+    },
+
+    lobby() {
+      return lobbyScene()?.snapshot() ?? null;
     },
 
     async waitForScreen(name: ScreenName, ms = 15000) {

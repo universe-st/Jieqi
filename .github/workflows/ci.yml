@@ -110,3 +110,19 @@ jobs:
           path: ui-smoke-out
           retention-days: 7
           if-no-files-found: warn
+
+      # Two browser pages (host + guest) over the dev-only BroadcastChannel LAN link: lobby, mixed
+      # game moves, resignation, commit-reveal settlement, rematch colour swap and a mid-game exit.
+      - name: Run online UI smoke
+        env:
+          JIEQI_UI_OUT: ui-online-out
+        run: pnpm test:ui:online
+
+      - name: Upload online UI smoke screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-online-smoke-screenshots
+          path: ui-online-out
+          retention-days: 7
+          if-no-files-found: warn

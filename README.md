@@ -1,7 +1,7 @@
 # 揭棋 · JieQi
 
-> 用 **Phaser 4 + phaser-mvvm** 写的**揭棋**（中国象棋变种）人机对战游戏。竖屏手机画面、
-> 中国古风，通过 **Cordova** 打包成签名的 Android APK。
+> 用 **Phaser 4 + phaser-mvvm** 写的**揭棋**（中国象棋变种）游戏：人机对战，以及**同一 Wi-Fi / 蓝牙的
+> 两台手机面对面联机**。竖屏手机画面、中国古风，通过 **Cordova** 打包成签名的 Android APK。
 
 ![对局](docs/screenshot.png)
 
@@ -12,6 +12,10 @@
 | 复盘回放 · 红方视角 | 复盘回放 · 黑方视角 | 复盘回放 · 全视角 |
 | --- | --- | --- |
 | ![红方视角](docs/screenshot-replay-red.png) | ![黑方视角](docs/screenshot-replay-black.png) | ![全视角](docs/screenshot-replay-full.png) |
+
+| 联机大厅（1.10） | 加入局域网房间 | 联机结算 · 终局校验通过 |
+| --- | --- | --- |
+| ![联机大厅](docs/screenshot-online-lobby.png) | ![加入房间](docs/screenshot-online-rooms.png) | ![联机结算](docs/screenshot-online-result.png) |
 
 | 复盘回放 · 迷雾红方视角（此手不可见） | 复盘回放 · 迷雾全视角（同一手） |
 | --- | --- |
@@ -28,13 +32,18 @@
 - **迷雾玩法** —— 只看得到己方棋子视野内的格子，雾里的落子与吃子不留痕迹；只有吃掉对方将帅才能获胜，
   将帅在可见直线上照面可发起「一骑讨」。
 
+**联机对战（1.10）**：两台 Android 手机在同一 Wi-Fi（自动搜索房间，或手动输入房主屏幕上的 `IP:端口`）
+或已配对的蓝牙设备上对弈；支持标准 / 混斗 / 迷雾三种玩法，房主选择玩法与执子，终局后可「再来一局」并自动
+交换执色。对局中不提供悔棋、提示、和棋与观战，联机战绩不计入本地人机纪录。
+
 ## 快速开始
 
 ```bash
 pnpm install --frozen-lockfile
 pnpm dev                          # http://127.0.0.1:5180
-pnpm test                         # 185 项规则 / AI / 统计 / 托盘 / 复盘回放单测
+pnpm test                         # 224 项规则 / AI / 统计 / 托盘 / 复盘回放 / 联机协议单测
 pnpm test:ui                      # 系统 Chrome 驱动，4 个视口的真实交互冒烟
+pnpm test:ui:online               # 双页面联机冒烟（开发模式 BroadcastChannel 传输）
 pnpm selfplay -- --difficulty hard --opponent normal --games 2 --plies 140 --seed 1001
 ./build-android-release.sh        # 签名 release APK（见「Android 打包」）
 ```
@@ -51,12 +60,18 @@ pnpm selfplay -- --difficulty hard --opponent normal --games 2 --plies 140 --see
   `开局 / 上一步 / 播放·暂停·重播 / 下一步 / 终局`（850ms 一步，终局自动停，终局播放自动从开局重播）；
   **红方 / 黑方 / 全视角** 三视角：红/黑按该方当时所见（迷雾按该方视野，暗子保持暗面，未见落子不进棋谱、
   不画上一步标记），全视角揭开全部暗子并显示全量棋谱；棋谱随当前步高亮并自动滚动
+- **局域网 / 蓝牙联机对战 1.10**：房主权威 + 客机影子棋局；发牌脱敏（暗子身份不上网，混斗连颜色都不上），
+  吃暗子只有吃子方收到真值；客机每一步本地重算并与房主公开结果比对，不一致自动向房主重新同步；
+  终局由房主公开 nonce，客机用开局 commit + 双方 nonce 重建种子、从发牌快照重放全谱并核对终局 Zobrist 键
+  （commit-reveal，防房主终局改谱）。原生传输是自带的 Cordova 插件 `cordova-plugins/jieqi-link`
+  （TCP 44721 + UDP 44722 发现 + 蓝牙经典 RFCOMM，仅连接已配对设备；Android 12+ 只申请
+  `BLUETOOTH_CONNECT` / `BLUETOOTH_ADVERTISE`，不申请定位 / 扫描权限）
 - **手机原生体验**：触感反馈开关（`navigator.vibrate` + `VIBRATE` 权限）、Android 返回键分层处理、
   前后台切换自动暂停 / 恢复音乐与计时
 - **可感知的古风质感**：纯代码烘焙的漆木 / 水墨 UI、木纹棋盘、象牙棋子与宝相花暗子，发牌 / 抬起 /
   落子弹跳 / 翻子 / 吃子 / 终局花瓣动效；BGM 淡入淡出与暂停恢复、14 个音效、重绘的启动图标
-- **工程门禁**：185 项单测、4 视口浏览器冒烟、GitHub Actions CI、APK badging / 签名 / 包内版本校验脚本、
-  `selfplay` 基准 CLI
+- **工程门禁**：224 项单测（其中 39 项联机相关：协议 / 封存 / 脱敏 / 影子引擎 / 双端会话 / 发现解析 / 版本与插件一致性 / 联机文案）、4 视口浏览器冒烟、
+  双页面联机冒烟、GitHub Actions CI、APK badging / 签名 / 权限 / 包内版本校验脚本、`selfplay` 基准 CLI
 
 ## 技术栈
 
@@ -67,10 +82,12 @@ src/core      规则引擎（零 Phaser、零 DOM，纯 Node 可单测）
 src/ai        PIMC 评估与搜索
 src/ui        程序化贴图 · 棋子/棋盘视图 · 动画库 · 主题
 src/audio     AudioDirector（交叉淡化 / 暂停恢复 / 14 音效）· haptics
-src/platform  Cordova 返回键 / 生命周期桥接
+src/net      联机纯逻辑：协议 / 封存校验 / 脱敏 / 影子棋局 / 发现 / 房主与客机会话
+src/platform  Cordova 返回键 / 生命周期桥接 · 联机传输适配（原生插件 / 开发模式 BroadcastChannel）
 src/vm        ViewModel · 偏好 · 本地战绩 · 托盘与引导规则
-src/scenes    Boot → Start → Draw（定先后）→ Game
+src/scenes    Boot → Start → OnlineLobby（联机大厅）→ Draw（定先后）→ Game
 src/debug     验收后门 window.__JIEQI__
+cordova-plugins/jieqi-link   本地 Cordova 插件：TCP/UDP + 蓝牙 RFCOMM（Java）
 ```
 
 ## 常用命令
@@ -78,11 +95,12 @@ src/debug     验收后门 window.__JIEQI__
 | 命令 | 用途 |
 | --- | --- |
 | `pnpm run typecheck` | TypeScript 严格类型检查 |
-| `pnpm test` | 185 项单测（`test/_scratch/**` 已从默认测试排除） |
+| `pnpm test` | 224 项单测（`test/_scratch/**` 已从默认测试排除） |
 | `pnpm test:ui` | 4 视口真实 Chrome 冒烟（可加 `-- --quick` 只跑桌面；截图默认在 `/tmp/jieqi-ui-smoke`） |
+| `pnpm test:ui:online` | 双页面联机冒烟：大厅建房 / 发现 / 接受、走子、认输、终局校验、再来一局换色、中途退出（截图默认在 `/tmp/jieqi-online-smoke`；`UI_URL=…` 可复用已启动的 dev server） |
 | `pnpm selfplay -- --difficulty hard --opponent normal --games 2 --plies 140 --seed 1001` | 双档自对弈 / 耗时与节点基准 |
 | `pnpm run build` | Vite 生产构建到 `dist/` |
-| `pnpm verify:apk -- release/jieqi-1.9.0-release.apk --expect-version 1.9.0 --expect-code 29` | 校验 APK badging、签名与包内版本 |
+| `pnpm verify:apk -- release/jieqi-1.10.0-release.apk --expect-version 1.10.0 --expect-code 30` | 校验 APK badging、权限、原生联机插件、签名与包内版本 |
 
 ## Android 打包
 
@@ -92,9 +110,13 @@ src/debug     验收后门 window.__JIEQI__
 ./build-android-release.sh --debug    # 未签名 debug APK
 ```
 
-> **versionCode 跟着 package.json 走**：当前由 `"androidVersionCode": 29` 决定；每次发布同时提升
+> **versionCode 跟着 package.json 走**：当前由 `"androidVersionCode": 30` 决定；每次发布同时提升
 > `version` 与 `androidVersionCode`。重打旧版时用 `JIEQI_VERSION_NAME=1.7.1 JIEQI_VERSION_CODE=27 ./build-android-release.sh --skip-web`。
 > 构建脚本以 `pnpm install --frozen-lockfile` 安装依赖，不会在出包途中改写锁文件。
+>
+> **联机插件**：`cordova-plugins/jieqi-link` 是仓库内的本地 Cordova 插件，构建脚本每次都会重新安装它
+> （`cordova/plugins`、`cordova/platforms` 照例是生成物，不入库），并把 TCP/UDP/蓝牙所需权限合并进 manifest。
+> 只连接系统蓝牙里**已配对**的设备，不做 BLE 扫描；模拟器通常没有蓝牙适配器，联机功能请以真机为准。
 >
 > ⚠️ **密钥库与口令是提交进仓库的**（一条命令出包，适合演示）；正式上架请自行生成密钥库、
 > 移出版本控制，改用环境变量传凭据（`JIEQI_KEYSTORE` 等）。
@@ -113,6 +135,11 @@ src/debug     验收后门 window.__JIEQI__
 - **Android 已在 API 36 模拟器上完成安装 / 启动 / 渲染与权限检查**（见 1.8 验收记录）；尚未覆盖所有厂商
   真机与低端机型的帧率 / 触感差异，困难档在低端机可能少完成几个采样世界。
 - PIMC 为不完全信息下的近似策略：高方差暗子局面与时限波动已在 `docs/DESIGN.md` 与 1.8 验收记录中说明。
+- **联机对战只覆盖 Android 真机 / 局域网与已配对蓝牙**：Web 生产构建没有任何联机传输（仅 Vite 开发模式
+  提供 BroadcastChannel 供双页自测）；不支持局中重连、观战、聊天、和棋、悔棋与提示。
+- **联机信任边界**：房主是行棋与终局结果的唯一权威，客机在局中防不住房主故意给出错误的公开结果；
+  终局 commit-reveal 只能证明「房主没有在终局改谱 / 换种子」。迷雾模式沿用单机同款信任边界（引擎侧
+  持真值，显示层按可见性过滤），因此不把迷雾模式当作防作弊的对局环境。
 
 ## 许可
 

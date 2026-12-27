@@ -90,6 +90,20 @@ export interface DuelInfo {
   readonly blocker: number | null;
 }
 
+/**
+ * What a shadow engine may know about a move an authority decided elsewhere.
+ *
+ * Omitted entirely by the authority itself (host, local/AI games): the board's own identities are the
+ * truth. A guest's shadow engine passes:
+ *  - `mover` when a face-down piece turned over — the identity the host's public event revealed;
+ *  - `captured` when a face-down piece was taken — its true identity if this observer is the capturer,
+ *    or `null` when the observer must not learn it (rule R7).
+ */
+export interface ObservedMove {
+  readonly mover?: Identity;
+  readonly captured?: Identity | null;
+}
+
 export interface MoveEvent {
   readonly move: Move;
   readonly color: Color;
@@ -220,6 +234,25 @@ export class JieqiGame {
           });
     board.fog = mode === 'fog';
     return new JieqiGame(board, createKnowledge(), seed, options.idlePlies ?? 80, mode);
+  }
+
+  /**
+   * Adopts an existing position as a fresh game — the entry point for a guest's shadow engine.
+   *
+   * The board may be a *masked deal* whose hidden pieces carry placeholder identities; the rules only
+   * read `homeKind` while a piece is face down, so legality and results stay exact until the host's
+   * authoritative events reveal the true identities. The board is cloned; the caller keeps its copy.
+   */
+  static fromBoard(
+    board: Board,
+    options: { mode?: GameMode; seed?: number; idlePlies?: number } = {},
+  ): JieqiGame {
+    const mode = options.mode ?? (board.fog ? 'fog' : board.mixed ? 'mixed' : 'standard');
+    const copy = board.clone();
+    copy.mixed = mode === 'mixed';
+    copy.fog = mode === 'fog';
+    copy.rehash();
+    return new JieqiGame(copy, createKnowledge(), options.seed ?? 0, options.idlePlies ?? 80, mode);
   }
 
   /** A copy sharing no mutable state — the AI runs its searches on one of these. */
@@ -374,8 +407,11 @@ export class JieqiGame {
   /**
    * Plays `move`. Throws rather than silently corrupting the position — on a move that is not legal,
    * and on one that 禁止循环追棋 or 禁止立即吃将 forbids.
+   *
+   * `observed` is only for a shadow engine following an authority (see {@link ObservedMove}); the
+   * authority and every local/AI caller omit it and keep the original behaviour exactly.
    */
-  apply(move: Move): MoveEvent {
+  apply(move: Move, observed?: ObservedMove): MoveEvent {
     if (this.result) throw new Error('apply: the game is already over');
     const board = this.board;
     const color = board.side;
@@ -408,14 +444,22 @@ export class JieqiGame {
     // `board.makeMove` against the true line (clear → win, hidden blocker → the charging king dies).
     const isDuel = board.fog && piece.kind === 'K' && capturedPiece?.kind === 'K';
 
-    const boardUndo = board.makeMove(move.from, move.to);
+    const boardUndo = board.makeMove(move.from, move.to, wasHidden ? observed?.mover : undefined);
+    // The piece as it now stands after a possible flip. In a shadow game this carries the identity
+    // the host revealed; in the authority it is the piece's own truth.
+    const movedAfter = board.at(move.to) ?? piece;
     // A reveal is public, and what it reveals is the piece's *true* colour — which in 混斗 is not
     // necessarily the colour of the side that moved it (rule M4).
-    if (wasHidden) noteRevealed(this.knowledge, piece.color, piece.kind);
-    // Rule R7 read carefully: the *loser* may not look, so `color` — the capturer — does.
+    if (wasHidden) noteRevealed(this.knowledge, movedAfter.color, movedAfter.kind);
+    // Rule R7 read carefully: the *loser* may not look, so `color` — the capturer — does. A shadow
+    // told `captured: null` records nothing at all.
     if (capturedPiece?.hidden) {
-      noteLearned(this.knowledge, color, capturedPiece.kind, capturedPiece.color);
+      if (!observed || observed.captured !== null) {
+        const seen = observed?.captured ?? capturedPiece;
+        noteLearned(this.knowledge, color, seen.kind, seen.color);
+      }
     }
+    const capturedIdentity = capturedPiece ? (observed?.captured ?? capturedPiece) : null;
 
     let duel: DuelInfo | null = null;
     if (isDuel) {
@@ -445,22 +489,22 @@ export class JieqiGame {
       move,
       color,
       pieceId: piece.id,
-      moverKind: piece.kind,
+      moverKind: movedAfter.kind,
       wasHidden,
-      revealedKind: wasHidden ? piece.kind : null,
-      revealedColor: wasHidden ? piece.color : null,
+      revealedKind: wasHidden ? movedAfter.kind : null,
+      revealedColor: wasHidden ? movedAfter.color : null,
       selfCheck,
       // A duel the charging king lost captures nothing — the mover's own general died instead, and
       // the enemy king never moved. The win case carries the enemy king like any ordinary capture,
       // because that is what the view has to spin away.
       captured:
-        capturedPiece && (!isDuel || (duel as DuelInfo).won)
+        capturedPiece && capturedIdentity && (!isDuel || (duel as DuelInfo).won)
           ? {
               pieceId: capturedPiece.id,
               square: move.to,
-              color: capturedPiece.color,
+              color: capturedIdentity.color,
               hidden: capturedPiece.hidden,
-              kind: capturedPiece.kind,
+              kind: capturedIdentity.kind,
             }
           : null,
       gaveCheck,
@@ -520,11 +564,12 @@ export class JieqiGame {
     }
   }
 
-  resign(color: Color): GameResult {
+  /** `text` lets online play say “对方已断开连接 / 退出对局” instead of the default 认输 line. */
+  resign(color: Color, text?: string): GameResult {
     this.result = {
       winner: other(color),
       kind: 'resign',
-      text: `${color === 'red' ? '红方' : '黑方'}认输`,
+      text: text ?? `${color === 'red' ? '红方' : '黑方'}认输`,
     };
     return this.result;
   }

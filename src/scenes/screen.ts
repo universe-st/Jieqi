@@ -15,7 +15,7 @@
  * readable from the debug backdoor without knowing anything about the scene tree.
  */
 
-export type ScreenName = 'start' | 'draw' | 'game';
+export type ScreenName = 'start' | 'lobby' | 'draw' | 'game';
 
 let current: ScreenName | null = null;
 

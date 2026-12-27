@@ -275,13 +275,23 @@ export class StartScene extends Phaser.Scene {
 
           // ---- primary action + settings + guide ------------------------------------------------
           Column({ width: 'fill', gap: 9, alignItems: 'center' }, () => {
-            Button('开始对局', {
-              variant: 'primary',
-              size: 'lg',
-              width: 'fill',
-              name: 'startButton',
-              label: '开始对局',
-              onClick: () => this.beginGame(),
+            Row({ width: 'fill', gap: 8, alignItems: 'center' }, () => {
+              Button('开始对局', {
+                variant: 'primary',
+                size: 'lg',
+                grow: 1,
+                name: 'startButton',
+                label: '开始对局',
+                onClick: () => this.beginGame(),
+              });
+              Button('联机对战', {
+                variant: 'secondary',
+                size: 'lg',
+                width: 118,
+                name: 'onlineButton',
+                label: '联机对战（局域网或蓝牙）',
+                onClick: () => this.openOnlineLobby(),
+              });
             });
 
             Row({ width: 'fill', gap: 8, alignItems: 'center' }, () => {
@@ -411,6 +421,19 @@ export class StartScene extends Phaser.Scene {
       saveMode(mode);
     }
     this.startWith(this.mode.value);
+  }
+
+  /** 联机对战 — hand over to the LAN / Bluetooth lobby. */
+  openOnlineLobby(): void {
+    if (this.leaving) return;
+    this.leaving = true;
+    this.cancelWelcome();
+    this.audio.play('click');
+    haptics.pulse('light');
+    this.cameras.main.fadeOut(240, 0, 0, 0);
+    this.cameras.main.once(Phaser.Cameras.Scene2D.Events.FADE_OUT_COMPLETE, () => {
+      this.scene.start('lobby');
+    });
   }
 
   /** The hand-over itself: fade, then 定先后 with the selected mode riding along. */

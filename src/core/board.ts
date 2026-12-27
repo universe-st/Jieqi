@@ -264,8 +264,17 @@ export class Board {
     this.h2 = h2;
   }
 
-  /** Applies a move. The caller must pass a pseudo-legal move; legality is checked in `rules.ts`. */
-  makeMove(from: number, to: number): Undo {
+  /**
+   * Applies a move. The caller must pass a pseudo-legal move; legality is checked in `rules.ts`.
+   *
+   * `reveal` is the shadow-engine seam: a guest's copy of the board is dealt with masked identities
+   * (`kind: 'P'`, placeholder colour), and the host's authoritative event tells it what the piece
+   * *really* was when it turned over. Passing that identity here makes the flipped piece take its
+   * true kind/colour *before* the Zobrist key is updated, so every downstream rule (check, hand-over,
+   * repetition) sees the same piece the host sees. Authority-side callers omit it and keep the
+   * piece's own identity, which is already the truth.
+   */
+  makeMove(from: number, to: number, reveal?: Identity): Undo {
     const moved = this.squares[from];
     if (!moved) throw new Error(`makeMove: no piece on square ${from}`);
     const captured = this.squares[to] ?? null;
@@ -290,8 +299,14 @@ export class Board {
     }
 
     // Rule R5: a hidden piece is turned face up as part of its move, and loses its square-based
-    // movement from that moment on.
-    const next: Piece = moved.hidden ? { ...moved, hidden: false } : moved;
+    // movement from that moment on. In a shadow game `reveal` supplies the identity the host saw.
+    const next: Piece = moved.hidden
+      ? {
+          ...moved,
+          hidden: false,
+          ...(reveal ? { kind: reveal.kind, color: reveal.color } : null),
+        }
+      : moved;
 
     // 迷雾 一骑讨 (rule F6): a king that flies at the enemy king duels it. The attempt is only ever
     // generated when the file between the kings shows no *visible* blocker, but hidden pieces may

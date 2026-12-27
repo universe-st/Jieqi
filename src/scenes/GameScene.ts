@@ -50,6 +50,8 @@ import {
 } from '../core/types';
 import { foggedBoardFor, visibleSquares } from '../core/vision';
 import { installNativeBridge } from '../platform/native';
+import { NetError, type OnlineSession, type SessionListener } from '../net/session';
+import { visiblePliesFor } from '../net/shadow';
 import { BoardView, type BoardCue, type DangerMark } from '../ui/BoardView';
 import { drawGameBackdrop } from '../ui/backdrop';
 import { CircleButton } from '../ui/CircleButton';
@@ -94,6 +96,8 @@ export interface GameSceneData {
   player?: Color;
   /** 标准 / 混斗 / 迷雾, chosen at the menu. Defaults to 标准. */
   mode?: GameMode;
+  /** 联机对局：大厅交接来的会话；缺省为人机对局。 */
+  online?: OnlineSession | null;
 }
 
 /**
@@ -192,6 +196,11 @@ export class GameScene extends Phaser.Scene {
   private replayTimer: Phaser.Time.TimerEvent | null = null;
   /** The move log's ScrollView (built in {@link buildBottom}); 复盘 keeps it following the current step. */
   private logScroll: ScrollView | null = null;
+  // ---- 1.10: 联机对战 --------------------------------------------------------------------------
+  /** The live online session; null in local / AI matches. */
+  private online: OnlineSession | null = null;
+  /** Serialises authoritative online animations, late resyncs and terminal events. */
+  private onlineChain: Promise<void> = Promise.resolve();
 
   constructor() {
     super('game');
@@ -199,8 +208,12 @@ export class GameScene extends Phaser.Scene {
 
   /** Takes the drawn colour from the draw screen before anything is built. */
   init(data: GameSceneData = {}): void {
-    this.vm.setPlayer(data.player ?? FIRST_MOVER);
-    this.vm.mode.value = data.mode ?? 'standard';
+    this.online = data.online ?? null;
+    this.vm.setOnline(this.online ? this.online.link : null);
+    this.vm.setPlayer(data.player ?? this.online?.myColor ?? FIRST_MOVER);
+    this.vm.mode.value = data.mode ?? this.online?.mode ?? 'standard';
+    this.onlineChain = Promise.resolve();
+    this.vm.awaitingHost.value = false;
     this.vm.difficulty.value = loadDifficulty();
     this.vm.captureHint.value = loadCaptureHint();
     // A scene that was left mid-move comes back with the previous match's bookkeeping still in place —
@@ -267,6 +280,12 @@ export class GameScene extends Phaser.Scene {
       this.pauseReplay();
       this.detachBridge?.();
       this.detachBridge = null;
+      if (this.online) {
+        this.online.setListener(null);
+        // leaveBoard() clears `online` itself before handing off; anything still set here was cut
+        // short (backdoor scene switch, OS teardown) and must not leave the peer hanging.
+        if (this.phase !== 'leaving') void this.online.leave('scene-closed');
+      }
     });
 
     // Android back / foreground lifecycle. Back is routed to the modal stack first (see handleBack):
@@ -278,6 +297,7 @@ export class GameScene extends Phaser.Scene {
       onResume: () => this.onAppResume(),
     });
 
+    if (this.online) this.online.setListener(this.onlineListener());
     void this.startNewGame(randomSeed());
   }
 
@@ -391,7 +411,16 @@ export class GameScene extends Phaser.Scene {
                 width: 86,
                 name: 'difficultyButton',
                 label: '难度设置',
+                visible: () => !vm.online.value,
                 onClick: this.tap(() => this.openDifficultyDialog()),
+              });
+              Text(() => vm.onlineLabel.value, {
+                size: 'xs',
+                tone: 'muted',
+                width: 86,
+                align: 'center',
+                name: 'onlineBadge',
+                visible: () => vm.online.value,
               });
               Button(() => (this.audio.muted ? '静音' : '音量'), {
                 size: 'sm',
@@ -637,8 +666,8 @@ export class GameScene extends Phaser.Scene {
             height: 46,
             grow: 1,
             name: 'undoButton',
-            // 复盘态：这三枚已不可用，让位给整行的「查看结算」，不再留三块灰按钮占位。
-            visible: () => !vm.reviewing.value,
+            // 复盘态 / 联机：这三枚不可用，让位给整行的「查看结算」，不再留三块灰按钮占位。
+            visible: () => !vm.reviewing.value && !vm.online.value,
             disabled: () => !vm.canUndo.value,
             onClick: this.tap(() => void this.undo()),
           });
@@ -648,7 +677,7 @@ export class GameScene extends Phaser.Scene {
             height: 46,
             grow: 1,
             name: 'hintButton',
-            visible: () => !vm.reviewing.value,
+            visible: () => !vm.reviewing.value && !vm.online.value,
             disabled: () => !vm.canAct.value,
             onClick: this.tap(() => void this.showHint()),
           });
@@ -659,7 +688,7 @@ export class GameScene extends Phaser.Scene {
             grow: 1,
             name: 'resignButton',
             visible: () => !vm.reviewing.value,
-            disabled: () => vm.finished.value,
+            disabled: () => vm.finished.value || vm.awaitingHost.value,
             onClick: this.tap(() => this.confirm('认输', '确定要认输吗？', () => this.resign())),
           });
           // 复盘态入口：关上结算面板之后回来看终局棋盘；一键重新打开结算。
@@ -691,7 +720,13 @@ export class GameScene extends Phaser.Scene {
             width: 62,
             name: 'menuButton',
             onClick: this.tap(() =>
-              this.confirm('回到菜单', '当前对局将结束，回到开始界面。', () => this.backToMenu()),
+              this.confirm(
+                '回到菜单',
+                this.vm.online.value
+                  ? '当前联机对局将结束并断开连接（按认输处理），回到开始界面。'
+                  : '当前对局将结束，回到开始界面。',
+                () => this.backToMenu(),
+              ),
             ),
           });
           Button('新局', {
@@ -700,6 +735,7 @@ export class GameScene extends Phaser.Scene {
             height: 46,
             width: 62,
             name: 'newGameButton',
+            visible: () => !vm.online.value,
             onClick: this.tap(() =>
               // Says which game is being re-dealt: 新局 keeps the mode, so a player who wants to go
               // back to 标准 has to leave through 菜单.
@@ -808,15 +844,25 @@ export class GameScene extends Phaser.Scene {
     this.vm.busy.value = false;
     this.vm.thinking.value = false;
     this.vm.thinkingProgress.value = 0;
+    this.vm.awaitingHost.value = false;
+    this.onlineChain = Promise.resolve();
     this.board.setLocked(false);
     // 复盘 may have left the board turned to 黑方视角; a new match always draws from the player's end.
     this.board.setFlipped(this.player === 'black');
     this.enter();
     try {
-      this.jieqi = JieqiGame.create({ seed, mode: this.vm.mode.value });
+      if (this.online) {
+        // 联机：session 已经握着权威 / 影子棋局（再来一局时也已换成新局），这里绝不能再发一次牌。
+        this.jieqi = this.online.game;
+        this.vm.mode.value = this.online.mode;
+      } else {
+        this.jieqi = JieqiGame.create({ seed, mode: this.vm.mode.value });
+      }
       // The replay timeline needs the dealt position, not the finished one: keep a copy before the
       // first move (including the AI's opening move) can touch the board.
-      this.replayInitial = this.jieqi.board.clone();
+      this.replayInitial = this.online
+        ? this.online.initialBoard.clone()
+        : this.jieqi.board.clone();
       this.selected = null;
       this.legalForSelected = [];
       this.sendsCheck = new Set();
@@ -834,6 +880,13 @@ export class GameScene extends Phaser.Scene {
       this.board.reconcile(this.jieqi.board);
     } finally {
       this.leave();
+    }
+    if (this.online) {
+      // 对手可能在大厅交接的瞬间认输 / 断线：先走完终局流程，而不是干等一个不会来的事件。
+      if (this.jieqi.result) await this.finishIfOver();
+      else if (!this.online.peerPresent) this.handleHostGone('closed');
+      this.refreshDanger();
+      return;
     }
     if (!this.jieqi.result && this.jieqi.sideToMove === this.ai) await this.runAi();
     this.refreshDanger();
@@ -1105,7 +1158,7 @@ export class GameScene extends Phaser.Scene {
     this.vm.status.value =
       this.jieqi.sideToMove === this.player
         ? `${this.jieqi.sideToMove === 'red' ? '红方' : '黑方'}先行，请落子`
-        : `电脑执${this.jieqi.sideToMove === 'red' ? '红' : '黑'}行棋…`;
+        : `${this.vm.opponentName.value}执${this.jieqi.sideToMove === 'red' ? '红' : '黑'}行棋…`;
   }
 
   /** The squares a move of the piece on `square` could reach but must not: it would expose the general. */
@@ -1139,6 +1192,10 @@ export class GameScene extends Phaser.Scene {
     // who taps and gets nothing back has no way to tell a rule from a bug.
     if (!this.jieqi.isSelectable(move)) {
       this.refuseRepeat(byPlayer);
+      return;
+    }
+    if (this.online) {
+      await this.playOnline(move, epoch);
       return;
     }
     this.enter();
@@ -1176,6 +1233,276 @@ export class GameScene extends Phaser.Scene {
         this.leave();
       }
     }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 1.10: 联机对战 — the host is authoritative; the guest's session already advanced its shadow
+  // ---------------------------------------------------------------------------------------------
+
+  /** Copies the session's current game / initial snapshot into the scene (it can be replaced at终局校验). */
+  private pullOnlineGame(): void {
+    if (!this.online) return;
+    this.jieqi = this.online.game;
+    this.replayInitial = this.online.initialBoard.clone();
+    this.vm.mode.value = this.online.mode;
+  }
+
+  /** A local tap in an online match: submit the intent, wait for the authoritative echo, then animate. */
+  private async playOnline(move: Move, epoch: number): Promise<void> {
+    const online = this.online;
+    if (!online) return;
+    const isGuest = online.role === 'guest';
+    this.enter();
+    try {
+      this.clearDanger();
+      this.clearSelection();
+      this.vm.awaitingHost.value = isGuest;
+      let event: MoveEvent;
+      try {
+        event = await online.submitLocalMove(move);
+      } catch (error) {
+        if (this.isStale(epoch)) return;
+        this.handleOnlineMoveFailure(error);
+        return;
+      } finally {
+        this.vm.awaitingHost.value = false;
+      }
+      if (this.isStale(epoch)) return;
+      await this.enqueueOnline(event, epoch);
+    } finally {
+      if (!this.isStale(epoch)) {
+        this.refreshDanger();
+        this.leave();
+      }
+    }
+  }
+
+  /** Serialises authoritative animations: own echo, opponent moves, resyncs and over events never overlap. */
+  private enqueueOnline(event: MoveEvent, epoch = this.matchEpoch): Promise<void> {
+    const run = async (): Promise<void> => {
+      if (this.isStale(epoch)) return;
+      this.pullOnlineGame();
+      this.enter();
+      this.clearDanger();
+      this.clearSelection();
+      try {
+        await this.animateAuthoritative(event, epoch);
+      } catch {
+        if (this.isStale(epoch)) return;
+        this.applyFog();
+        this.board.reconcile(this.jieqi.board);
+        this.syncVm();
+        this.vm.status.value = '落子动画异常，棋局已同步';
+      } finally {
+        if (!this.isStale(epoch)) {
+          this.refreshDanger();
+          this.leave();
+        }
+      }
+    };
+    const next = this.onlineChain.then(run, run);
+    this.onlineChain = next.catch(() => {});
+    return next;
+  }
+
+  /** The shared pipeline for authoritative events: fog → animation → afterMove → ending. */
+  private async animateAuthoritative(event: MoveEvent, epoch: number): Promise<void> {
+    this.applyFog();
+    if (event.duel) {
+      await withTimeout(this.playDuel(event), 7500);
+    } else {
+      await withTimeout(this.board.playMove(this.jieqi.board, event));
+    }
+    if (this.isStale(epoch)) return;
+    this.afterMove(event);
+    await this.finishIfOver();
+  }
+
+  private handleOnlineMoveFailure(error: unknown): void {
+    this.syncVm();
+    if (!(error instanceof NetError)) {
+      this.vm.status.value = '这一步未能发出，请重试';
+      return;
+    }
+    switch (error.code) {
+      case 'closed':
+        this.handleHostGone('closed');
+        return;
+      case 'timeout':
+        this.vm.status.value = '对方长时间没有回应，正在重新同步…';
+        return;
+      case 'gameOver':
+        return;
+      default:
+        this.vm.status.value = error.message || '这一步未被房主接受，请重新落子';
+    }
+  }
+
+  private onlineListener(): SessionListener {
+    return {
+      onMove: (event) => {
+        if (!this.online || !this.sys.isActive()) return;
+        void this.enqueueOnline(event);
+      },
+      onOver: (result) => {
+        if (!this.online) return;
+        const epoch = this.matchEpoch;
+        const task = async (): Promise<void> => {
+          if (!this.online || this.isStale(epoch)) return;
+          this.pullOnlineGame();
+          this.syncVm();
+          this.vm.status.value = result.text;
+          await this.finishIfOver();
+        };
+        const next = this.onlineChain.then(task, task);
+        this.onlineChain = next.catch(() => {});
+      },
+      onResync: (game, events) => {
+        if (!this.online) return;
+        const epoch = this.matchEpoch;
+        const task = async (): Promise<void> => {
+          if (!this.online || this.isStale(epoch)) return;
+          this.applyOnlineResync(game, events);
+        };
+        const next = this.onlineChain.then(task, task);
+        this.onlineChain = next.catch(() => {});
+      },
+      onPeerLeft: (info) => {
+        if (!this.online || this.phase === 'leaving') return;
+        if (info.duringGame && this.online.role === 'guest') {
+          this.handleHostGone(info.reason);
+        } else if (!info.duringGame && this.jieqi?.result) {
+          this.vm.status.value = '对方已离开房间';
+        }
+      },
+      onRematchOffer: () => this.showRematchOffer(),
+      onRematchStarted: () => this.handleRematchStarted(),
+      onStatus: (text) => {
+        if (!this.online || this.phase !== 'playing') return;
+        this.vm.status.value = text;
+      },
+    };
+  }
+
+  /** Guest: after a rejected intent or a detected divergence, redraw the shadow from a host snapshot. */
+  private applyOnlineResync(game: JieqiGame, events: MoveEvent[]): void {
+    if (!this.online || this.phase === 'leaving' || !this.sys.isActive()) return;
+    this.jieqi = game;
+    const initial = this.online.initialBoard;
+    this.replayInitial = initial.clone();
+    this.visiblePlies = visiblePliesFor(initial, events, this.player, this.jieqi.mode);
+    this.selected = null;
+    this.legalForSelected = [];
+    this.sendsCheck = new Set();
+    this.board.clearHighlights();
+    this.board.setSelection(null);
+    this.board.setLegalTargets([]);
+    this.board.setSendsCheck(this.sendsCheck);
+    this.board.setLastMove(null);
+    this.applyFog();
+    this.board.reconcile(this.jieqi.board);
+    const last = events[events.length - 1];
+    if (last) this.board.setLastMove(last.move);
+    const checked = this.jieqi.inCheck(this.jieqi.sideToMove)
+      ? this.jieqi.board.kingSq[this.jieqi.sideToMove]
+      : -1;
+    this.board.setCheckSquare(
+      checked >= 0 && this.isCheckVisible(this.jieqi.sideToMove) ? checked : null,
+    );
+    this.vm.awaitingHost.value = false;
+    this.syncVm();
+    this.vm.status.value = '棋局已重新同步';
+  }
+
+  /** Guest only: the host vanished — say so honestly instead of inventing a win or a loss. */
+  private handleHostGone(reason: string): void {
+    if (this.phase === 'leaving' || !this.online || this.online.role !== 'guest') return;
+    if (this.jieqi?.result) return;
+    this.matchEpoch += 1;
+    this.clearSelection();
+    this.board.setLocked(true);
+    this.vm.awaitingHost.value = false;
+    this.vm.status.value = '与房主的连接已断开';
+    this.audio.play('omen');
+    this.notice(
+      '连接已断开',
+      reason === 'timeout'
+        ? '与房主的连接长时间无响应，对局已结束。'
+        : '与房主的连接已断开，对局已结束。',
+      () => this.backToMenu(),
+    );
+  }
+
+  private showRematchOffer(): void {
+    if (!this.online || (this.phase !== 'result' && this.phase !== 'review')) return;
+    this.confirm(
+      '再来一局',
+      '对方邀请你再来一局，接受后将交换执色并开始新对局。',
+      () => {
+        this.online?.respondRematch(true);
+        this.vm.status.value = '已接受，正在准备新对局…';
+      },
+      true,
+      () => {
+        this.online?.respondRematch(false);
+      },
+    );
+  }
+
+  private handleRematchStarted(): void {
+    if (!this.online) return;
+    this.closeModals();
+    this.vm.setPlayer(this.online.myColor);
+    void this.startNewGame(0);
+  }
+
+  /** Online 再来一局: offer, wait for the answer, reopen the sheet when declined. */
+  private requestOnlineRematch(): void {
+    const online = this.online;
+    if (!online || this.phase === 'leaving') return;
+    if (!online.peerPresent) {
+      this.vm.status.value = '对方已离开，无法再来一局';
+      this.openResult();
+      return;
+    }
+    this.vm.status.value = '已邀请对方再来一局，等待回应…';
+    void online
+      .requestRematch()
+      .then((ok) => {
+        if (!this.online || this.phase === 'leaving') return;
+        if (ok) {
+          this.vm.status.value = '对方已接受，正在准备新对局…';
+        } else {
+          this.vm.status.value = '对方拒绝了再来一局';
+          if (this.jieqi.result) this.openResult();
+        }
+      })
+      .catch(() => {
+        if (this.online && this.phase !== 'leaving' && this.jieqi.result) this.openResult();
+      });
+  }
+
+  /** A one-button notice dialog (connection lost, etc.). */
+  private notice(title: string, body: string, onOk: () => void): void {
+    this.mvvm.modal.open(
+      () => {
+        Panel({ variant: 'surface', radius: 12, padding: 16, width: 316, gap: 12 }, () => {
+          Text(title, { size: 'lg', name: 'noticeTitle' });
+          Text(body, { size: 'sm', tone: 'muted', wrap: true, name: 'noticeBody' });
+          Button('返回菜单', {
+            variant: 'primary',
+            size: 'md',
+            width: 'fill',
+            name: 'noticeOk',
+            onClick: this.tap(() => {
+              this.mvvm.modal.closeTop();
+              onOk();
+            }),
+          });
+        });
+      },
+      { name: 'notice', scrim: 0.7, dismissible: false },
+    );
   }
 
   /**
@@ -1364,7 +1691,7 @@ export class GameScene extends Phaser.Scene {
     this.audio.play('check');
     screenWash(this, C.check, 0.18);
     const mine = event.color === this.player;
-    void banner(this, '反 将', mine ? '翻出敌方棋子 · 请解将' : '电脑翻出敌子 · 反将自身', C.check, {
+    void banner(this, '反 将', mine ? '翻出敌方棋子 · 请解将' : `${this.vm.opponentName.value}翻出敌子 · 反将自身`, C.check, {
       holdMs: 760,
     });
   }
@@ -1390,7 +1717,7 @@ export class GameScene extends Phaser.Scene {
     screenWash(this, C.check, 0.18);
     // Who is being told to answer: the player, or the computer that just put them in check.
     const mine = side === this.player;
-    void banner(this, '将 军', mine ? '请解将' : '电脑将军', C.check, { holdMs: 620 });
+    void banner(this, '将 军', mine ? '请解将' : `${this.vm.opponentName.value}将军`, C.check, { holdMs: 620 });
   }
 
   /**
@@ -1499,7 +1826,14 @@ export class GameScene extends Phaser.Scene {
     // `force` lets Back open this dialog while the computer is thinking (an ordinary HUD tap stays
     // blocked while the board is locked). Leaving bumps the match epoch, so the in-flight search is
     // discarded instead of landing on a match that no longer exists.
-    this.confirm('退出对局', '当前对局将结束，回到开始界面。', () => this.backToMenu(), true);
+    this.confirm(
+      '退出对局',
+      this.online
+        ? '当前联机对局将结束并断开连接（按认输处理），回到开始界面。'
+        : '当前对局将结束，回到开始界面。',
+      () => this.backToMenu(),
+      true,
+    );
     return true;
   }
 
@@ -1508,11 +1842,13 @@ export class GameScene extends Phaser.Scene {
     // 复盘播放跟着应用退到后台而暂停；回来时停在原处，由玩家决定要不要继续播放。
     this.pauseReplay();
     this.audio.pause();
+    this.online?.setForeground(false);
   }
 
   private onAppResume(): void {
     this.resumeClock();
     this.audio.resume();
+    this.online?.setForeground(true);
   }
 
   /** Active-time clock — starts at the deal, pauses while the app is in the background. */
@@ -1573,6 +1909,12 @@ export class GameScene extends Phaser.Scene {
     const at = Date.now();
     const durationMs = this.elapsedMs();
     this.stopClock();
+    if (this.online) {
+      // 联机对局不计入本地人机战绩：难度 / 连胜这些 PvE 数字不被人情局污染。
+      this.lastRecordSaved = false;
+      this.lastStats = null;
+      return;
+    }
     const record = makeRecord({
       id: newGameId(at),
       at,
@@ -1603,11 +1945,23 @@ export class GameScene extends Phaser.Scene {
     // replay back into the finished, fully revealed board before the settlement sheet opens.
     const wasReview = this.phase === 'review';
     if (wasReview) this.pauseReplay();
+    const online = this.online;
     const outcome = outcomeFor(result.winner, this.player);
     const stats = this.lastStats ?? summarize([]);
-    const recordLine = this.lastRecordSaved
-      ? `已记入本地战绩：共 ${stats.total} 场 · ${stats.wins}胜 ${stats.losses}负 ${stats.draws}和`
-      : '本局未写入本地战绩（本地存储不可用），不影响继续对局';
+    const recordLine = online
+      ? '联机对局 · 不计入本地人机战绩'
+      : this.lastRecordSaved
+        ? `已记入本地战绩：共 ${stats.total} 场 · ${stats.wins}胜 ${stats.losses}负 ${stats.draws}和`
+        : '本局未写入本地战绩（本地存储不可用），不影响继续对局';
+    const verifyLine = online
+      ? online.verification === 'ok'
+        ? '终局校验：通过 · 已按封存种子重建全量棋局'
+        : online.verification === 'failed'
+          ? '终局校验：未通过 · 结果可能不可信，请谨慎参考'
+          : online.role === 'host'
+            ? '终局校验：房主权威对局'
+            : '终局校验：进行中'
+      : '';
     const win = outcome === 'win';
     const draw = outcome === 'draw';
     this.vm.reviewing.value = false;
@@ -1623,16 +1977,27 @@ export class GameScene extends Phaser.Scene {
         headline: draw ? '和 棋' : win ? '胜' : '负',
         reason: result.text,
         modeLabel: MODE_NAME[this.vm.mode.value],
-        difficultyLabel: DIFFICULTY_LABEL[this.vm.difficulty.value],
+        difficultyLabel: online
+          ? online.link === 'bluetooth'
+            ? '蓝牙联机'
+            : '局域网联机'
+          : DIFFICULTY_LABEL[this.vm.difficulty.value],
         plies: this.jieqi.ply,
         durationMs: this.elapsedMs(),
         captures: this.captureCounts(),
         recordLine,
-        streakLine: `当前连胜 ${stats.currentStreak} · 最长连胜 ${stats.bestStreak}`,
+        streakLine: online
+          ? verifyLine
+          : `当前连胜 ${stats.currentStreak} · 最长连胜 ${stats.bestStreak}`,
+        ...(online ? { opponentLabel: '对手', againLabel: '再来一局（交换执色）' } : {}),
       },
       {
         onAgain: () => {
           if (this.phase === 'leaving') return;
+          if (this.online) {
+            this.requestOnlineRematch();
+            return;
+          }
           this.phase = 'leaving';
           this.redraw();
         },
@@ -2084,6 +2449,13 @@ export class GameScene extends Phaser.Scene {
     // 重复点击防抖：淡出期间第二次「再来一局 / 返回菜单 / 新局」不得再排一次场景切换。
     if (this.leavingBoard) return;
     this.leavingBoard = true;
+    if (this.online) {
+      // 联机：中途退出按认输处理并通知对方；终局后退出只是告别（bye）。
+      const session = this.online;
+      this.online = null;
+      session.setListener(null);
+      void session.leave('leave');
+    }
     this.matchEpoch += 1;
     this.phase = 'leaving';
     this.stopClock();
@@ -2105,7 +2477,7 @@ export class GameScene extends Phaser.Scene {
 
   /** Takes back the player's last move together with the AI's reply. */
   async undo(): Promise<void> {
-    if (this.locked || this.jieqi.result || this.jieqi.ply === 0) return;
+    if (this.online || this.locked || this.jieqi.result || this.jieqi.ply === 0) return;
     const epoch = this.matchEpoch;
     this.enter();
     this.clearDanger();
@@ -2152,7 +2524,7 @@ export class GameScene extends Phaser.Scene {
 
   /** Asks the engine for a suggestion and flashes it on the board. */
   async showHint(): Promise<ScoredMove[]> {
-    if (this.locked || this.jieqi.result || this.jieqi.sideToMove !== this.player) return [];
+    if (this.online || this.locked || this.jieqi.result || this.jieqi.sideToMove !== this.player) return [];
     this.enter();
     try {
       this.vm.status.value = '正在计算提示…';
@@ -2199,6 +2571,29 @@ export class GameScene extends Phaser.Scene {
 
   resign(): void {
     if (this.jieqi.result || this.phase === 'leaving') return;
+    const online = this.online;
+    if (online) {
+      // 房主：本地立即生效并广播；客机：等房主回 over（成功或失败都要解锁）。
+      this.enter();
+      void online
+        .resign()
+        .then(() => {
+          if (!this.online || this.phase === 'leaving') return;
+          this.pullOnlineGame();
+          this.clearSelection();
+          this.syncVm();
+          return this.finishIfOver();
+        })
+        .catch((error: unknown) => {
+          if (this.phase !== 'leaving' && !this.jieqi.result) {
+            this.vm.status.value = error instanceof Error ? error.message : '认输请求未送达';
+          }
+        })
+        .finally(() => {
+          if (this.phase !== 'leaving') this.leave();
+        });
+      return;
+    }
     this.enter();
     this.jieqi.resign(this.player);
     this.clearSelection();
@@ -2218,9 +2613,22 @@ export class GameScene extends Phaser.Scene {
     openVolumeDialog(this.mvvm, this.audio);
   }
 
-  /** A yes/no dialog, built with the DSL and hosted by the plugin's modal stack. */
-  private confirm(title: string, body: string, onYes: () => void, force = false): void {
+  /**
+   * A yes/no dialog, built with the DSL and hosted by the plugin's modal stack.
+   *
+   * `onNo` (optional) makes the dialog non-dismissible and routes 取消 / hardware Back / any forced
+   * close that was not an explicit answer to it — used by the rematch invitation so the offer is
+   * always answered one way or the other.
+   */
+  private confirm(
+    title: string,
+    body: string,
+    onYes: () => void,
+    force = false,
+    onNo?: () => void,
+  ): void {
     if ((!force && this.locked) || this.phase === 'leaving') return;
+    let answered = false;
     this.mvvm.modal.open(
       () => {
         Panel({ variant: 'surface', radius: 12, padding: 16, width: 316, gap: 12 }, () => {
@@ -2234,7 +2642,11 @@ export class GameScene extends Phaser.Scene {
               // Named so an acceptance run can press them with a real mouse click, like every other
               // control in the game.
               name: 'confirmCancel',
-              onClick: this.tap(() => this.mvvm.modal.closeTop()),
+              onClick: this.tap(() => {
+                answered = true;
+                this.mvvm.modal.closeTop();
+                onNo?.();
+              }),
             });
             Button('确定', {
               variant: 'primary',
@@ -2242,6 +2654,7 @@ export class GameScene extends Phaser.Scene {
               width: 104,
               name: 'confirmOk',
               onClick: this.tap(() => {
+                answered = true;
                 this.mvvm.modal.closeTop();
                 onYes();
               }),
@@ -2249,7 +2662,17 @@ export class GameScene extends Phaser.Scene {
           });
         });
       },
-      { name: 'confirm', scrim: 0.6 },
+      {
+        name: 'confirm',
+        scrim: 0.6,
+        dismissible: onNo === undefined,
+        onClose: () => {
+          if (!answered) {
+            answered = true;
+            onNo?.();
+          }
+        },
+      },
     );
   }
 
@@ -2269,6 +2692,11 @@ export class GameScene extends Phaser.Scene {
   /** The colour the computer plays. */
   get aiColor(): Color {
     return this.ai;
+  }
+
+  /** 联机对局会话；人机对局为 null（验收探针与测试读取）。 */
+  get onlineMatch(): OnlineSession | null {
+    return this.online;
   }
 
   /** 标准 or 混斗 — what this match was dealt as. */

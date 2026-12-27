@@ -22,7 +22,7 @@
 #   EXPECT_MIN_SDK   expected minSdk (optional)
 #   EXPECT_TARGET_SDK expected targetSdk (optional)
 #   EXPECT_CERT_SHA256 expected signer certificate SHA-256, lowercase hex (optional)
-#   EXPECT_STRINGS   comma-separated copy that must appear in the web bundle (default: 揭棋,标准,混斗,迷雾)
+#   EXPECT_STRINGS   comma-separated copy that must appear in the web bundle (default: 揭棋,标准,混斗,迷雾,联机对战,局域网对战,蓝牙对战)
 #   EXPECT_SHA256    expected APK SHA-256 (optional)
 #   ANDROID_HOME / ANDROID_SDK_ROOT   Android SDK location
 #
@@ -112,7 +112,7 @@ EXPECT_MIN_SDK="${EXPECT_MIN_SDK:-}"
 EXPECT_TARGET_SDK="${EXPECT_TARGET_SDK:-}"
 EXPECT_CERT_SHA256="${EXPECT_CERT_SHA256:-}"
 EXPECT_SHA256="${EXPECT_SHA256:-}"
-EXPECT_STRINGS="${EXPECT_STRINGS:-揭棋,标准,混斗,迷雾}"
+EXPECT_STRINGS="${EXPECT_STRINGS:-揭棋,标准,混斗,迷雾,联机对战,局域网对战,蓝牙对战}"
 
 # ---------------------------------------------------------------------------------------------
 # 1. Artifact
@@ -244,6 +244,28 @@ if [[ -n "$EXPECT_TARGET_SDK" ]]; then
   if [[ "$TARGET_SDK" == "$EXPECT_TARGET_SDK" ]]; then ok "targetSdk matches EXPECT_TARGET_SDK ($EXPECT_TARGET_SDK)"; else bad "targetSdk mismatch: got '$TARGET_SDK', expected '$EXPECT_TARGET_SDK'"; fi
 fi
 # ---------------------------------------------------------------------------------------------
+# 3b. Native link plugin — manifest permissions (1.10: LAN + Bluetooth Classic)
+# ---------------------------------------------------------------------------------------------
+step "Native link permissions (aapt badging)"
+for perm in \
+  android.permission.INTERNET \
+  android.permission.ACCESS_NETWORK_STATE \
+  android.permission.BLUETOOTH \
+  android.permission.BLUETOOTH_CONNECT \
+  android.permission.BLUETOOTH_ADVERTISE; do
+  if printf '%s\n' "$BADGING" | grep -q "uses-permission: name='$perm'"; then
+    ok "permission present: $perm"
+  else
+    bad "permission missing from APK manifest: $perm"
+  fi
+done
+if printf '%s\n' "$BADGING" | grep -q 'BLUETOOTH_SCAN'; then
+  bad "BLUETOOTH_SCAN is requested — JieQi only talks to already-paired devices, remove it from the manifest"
+else
+  ok "BLUETOOTH_SCAN not requested (paired devices only, no location-flagged scan permission)"
+fi
+
+# ---------------------------------------------------------------------------------------------
 # 4. Signature
 # ---------------------------------------------------------------------------------------------
 step "Signature (apksigner verify --print-certs)"
@@ -322,6 +344,20 @@ if [[ "$JS_COUNT" -gt 0 ]]; then
   ok "JS bundle(s) under assets/www/assets: $JS_COUNT"
 else
   bad "no JS bundle under assets/www/assets/*.js — the Cordova web payload looks incomplete"
+fi
+
+# The 1.10 link transport is Java code inside the APK, not only web copy: its class must be in a dex.
+DEX_HAS_LINK_PLUGIN=0
+while IFS= read -r dex; do
+  [[ -n "$dex" ]] || continue
+  # grep -c reads the whole dex (no SIGPIPE for unzip under pipefail); -a treats the dex as text.
+  DEX_HITS="$(unzip -p "$APK" "$dex" 2>/dev/null | grep -a -c 'com/jieqi/link/JieqiLinkPlugin' || true)"
+  if [[ "${DEX_HITS:-0}" -gt 0 ]]; then DEX_HAS_LINK_PLUGIN=1; break; fi
+done < <(printf '%s\n' "$ZIP_LIST" | awk '$4 ~ /^classes.*\.dex$/ { print $4 }')
+if [[ "$DEX_HAS_LINK_PLUGIN" -eq 1 ]]; then
+  ok "native link plugin compiled into the APK (com.jieqi.link.JieqiLinkPlugin)"
+else
+  bad "native link plugin class not found in classes*.dex — the APK would ship without LAN/Bluetooth transport"
 fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/jieqi-verify.XXXXXX")"

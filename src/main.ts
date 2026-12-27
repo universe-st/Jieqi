@@ -22,6 +22,7 @@ import { installBackdoor } from './debug/backdoor';
 import { BootScene } from './scenes/BootScene';
 import { DrawScene } from './scenes/DrawScene';
 import { GameScene } from './scenes/GameScene';
+import { OnlineLobbyScene } from './scenes/OnlineLobbyScene';
 import { StartScene } from './scenes/StartScene';
 import { loadGameFont } from './ui/font';
 import { loadingPage } from './ui/loading';
@@ -86,7 +87,7 @@ async function boot(): Promise<void> {
     },
     // The first entry is started for us; the rest are reached with `scene.start(...)`. `boot` queues the
     // soundtrack and hands over to the menu, so no screen is ever the first to wait for a file.
-    scene: [BootScene, StartScene, DrawScene, GameScene],
+    scene: [BootScene, StartScene, OnlineLobbyScene, DrawScene, GameScene],
   });
 
   installBackdoor(game);

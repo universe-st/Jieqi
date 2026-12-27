@@ -1307,3 +1307,128 @@ AVD `pmvvm_api36`（android-36 google_apis arm64-v8a，端口 emulator-5554）�
 **边界**：模拟器为软件 GPU，不代表真机帧率 / 触感；本轮未在实体手机上安装。回放棋谱行本身不可点击跳转
 （跳转由 开局 / 上一步 / 下一步 / 终局 / 播放 完成）；红/黑视角展示的是该方在当时所见（终局按全视角查看全部暗子）；
 打包与镜像配置同 1.8.0（仓库外 `~/.gradle/init.d/jieqi-mirror.gradle` 不属于提交内容）。下一版 versionCode 从 **30** 起。
+
+## 17. 1.10.0 — 局域网 / 蓝牙联机对战（2026-12-27）
+
+### 17.1 做了什么
+
+- **协议与信任模型**（`src/net/`，纯 TS，零 Phaser / DOM）：NDJSON 帧（上限 64 KiB、逐字段严格校验）；
+  房主权威 `JieqiGame` + 客机影子 `JieqiGame`；脱敏发牌（暗子 `kind` 永不上网，混斗颜色改为半场占位色）；
+  `redactEventFor` 让吃暗子的真值只到吃子方；客机 `apply(move, observed)` 本地重算并核对
+  合法着法数 / 回合 / 将军 / 易主 / 一骑讨 / 终局 / 吃子形状，不一致或 intent 被拒即 `syncRequest → state` 重建。
+- **终局 commit-reveal**：`welcome.commit = SHA-256("jieqi-commit-v1|hostNonce")`；`hello.guestNonce`；
+  种子由双方 nonce 经 SHA-256 推出；终局 `final = {result, hostNonce, finalKey}`；客机校验 commit、重建
+  `JieqiGame`、重放全谱、核对终局 Zobrist 键与结果后才采用全量真相棋局；失败时保留影子棋局并在结算面板
+  明示。房主侧 `verification = 'host'`，客机成功 `'ok'`、失败 `'failed'`。
+- **双端会话**（`session.ts` / `host.ts` / `guest.ts`）：`join → refuse / welcome → hello → start`；
+  `intent(id, kind, ply, move)` 校验顺序为 阶段 → 客机行棋 → 手数 → `isSelectable` → `apply`；
+  `reject(stale|notYourTurn|illegal|gameOver)` + 客机自动重同步；`over`、`state`、`syncRequest`；
+  `rematchOffer/Accept/Decline` 在同一连接上重新握手并交换执色；`ping/pong` 心跳 5s、超时 20s；
+  `bye`；前台恢复即同步。客机掉线 / 超时 → 房主判胜（「对方已断开，超时判负」）；房主断开 → 客机如实提示；
+  中途退出按认输处理。会话全部可注入 `MemoryEndpoint` / 内存传输单测。
+- **原生传输**：`cordova-plugins/jieqi-link`（`JieqiLinkPlugin.java` + `LineConnection.java`）——TCP 44721
+  （被占用回退临时端口并在 `startLanHost` 结果回传真实端口）、UDP 44722 发现应答 / 广播探测（1.2s）、
+  蓝牙经典 RFCOMM（固定 UUID，服务名 `JieQi`，仅已配对设备）、`btStatus / btRequestPermissions /
+  btRequestEnable / btRequestDiscoverable / btOpenSettings / startBtHost / joinBt`；Android 12+ 运行时权限
+  `BLUETOOTH_CONNECT` / `BLUETOOTH_ADVERTISE`，不申请 `BLUETOOTH_SCAN`；按连接 id 分发事件，支持同时
+  在途的多个敲门者（协议层回 `busy`）。
+- **适配与界面**：`src/platform/link.ts`（原生桥，缓存 `claimClient` 之前先到的消息）与 `link-dev.ts`
+  （仅开发模式动态加载的 BroadcastChannel 模拟）；`OnlineLobbyScene`（选择方式 → 房主配置 → 等待 / 加入
+  局域网 / 加入蓝牙，含「怎么联机」说明、自动扫描、手动 `IP:端口`、已配对设备、加入请求接受 / 拒绝、
+  蓝牙权限 / 开关 / 可被发现）；开始页新增「联机对战」；`GameScene` 接入联机管线（串行动画队列、
+  `playOnline`、重同步、断线提示、再来一局、结算文案、战绩隔离）；`GameViewModel` 增加
+  `online / linkKind / awaitingHost` 与「对手」文案。
+- **构建与验收工具**：构建脚本每次重装本地插件；`verify-release.sh` 增加权限 / `BLUETOOTH_SCAN` 缺席 /
+  dex 类检查与 1.10 文案；新增 `scripts/ui-online-smoke.mjs`；后门增加 `state().online` 与 `lobby()`；
+  版本 1.10.0 / versionCode 30。
+
+### 17.2 测试与浏览器实测
+
+| 检查 | 结果 |
+| --- | --- |
+| `pnpm run typecheck` | 通过，0 错误 |
+| `pnpm test` | **18 文件 / 224 条全部通过**（原 185 + 新 39：`net-commit` 4 · `net-protocol` 4 · `net-discovery` 4 · `net-shadow` 10 · `net-session` 13 · `app-version` 2 · `online-viewmodel` 2） |
+| 影子引擎随机整局 | `net-shadow` 对 标准 / 混斗 / 迷雾 × 客机红 / 黑 各跑一整局：逐手合法着法数、回合、将军、一骑讨、吃子、终局与权威完全一致；`verifyFinal` 正确拒绝改 nonce / 改棋谱 / 改 finalKey / 改结果 |
+| 双端会话（内存链路） | `net-session` 13 条：三模式 × 房主红 / 黑整局；非法 / 非本方回合 / 旧手数 intent 被拒且不改变棋局；伪造 `move` 判协议错误并判房主胜；版本不符 / 拒绝加入 / 房间占用；双方认输；断线；同步；静默客机超时；互发心跳保持在线；双向再来一局与换色 |
+| `pnpm run build` | 通过；`dist/assets/index-BKkiG3M8.js` 1,858.68 kB（gzip 503.80 kB），生产包**不含** `jieqi-dev-lan` 开发传输 |
+| `pnpm test:ui`（4 视口回归） | **4/4 PASS**：desktop 1280×900、mobile 360×640、390×844、450×900；每视口 17–18 张截图，backdoor / console / page 错误均为 0；人机流程、复盘、再来一局、迷雾等原有断言全部保持 |
+| `pnpm test:ui:online`（开发链路双页） | **PASS — 26 条检查**（390×844，host / guest 两个独立页面，真实鼠标点击）：开始页「联机对战」→ 大厅 → 房主选混斗创建 → 客机发现并加入 → 房主接受 → 双端开局（角色 / 传输 / 执色相反 / 玩法一致 / 红先 / 影子合法着法数一致）→ 双方交替走 6 手且手数、回合一致 → 客机认输 → 双端结算一致、客机 `verification === 'ok'`、房主 `'host'` → 房主发起再来一局、客机接受 → 执色互换、验证重置 `'pending'`、新局走 2 手 → 客机菜单退出按认输、房主判胜并看到对方离开 → 双端本地战绩 0 → 0 页面 / 控制台错误；截图存 `/tmp/jieqi-online-smoke-final` |
+| 文档截图 | `docs/screenshot-online-lobby.png` / `screenshot-online-rooms.png` / `screenshot-online-result.png`（上述冒烟取帧） |
+| CI | `.github/workflows/ci.yml` 的 UI job 在四视口冒烟后追加 `pnpm test:ui:online`，并上传 `ui-online-out` 截图产物（保留 7 天） |
+
+### 17.3 集成过程中修掉的问题
+
+1. **原生插件 Java 编译失败**：`discoverRooms` 调用 `JSONObject.put("rooms", …)` 抛出受检 `JSONException`
+   而签名只声明 `throws IOException`；补 `throws IOException, JSONException`（`discoverLan` 的 `Runnable`
+   外层 `catch (Exception)` 统一回 `E_DISCOVERY`）。
+2. **`verify-release.sh` 的 dex 检查在 `set -o pipefail` 下误报**：`unzip -p … | grep -aq` 中 `grep -q`
+   命中即退出导致 `unzip` 收到 SIGPIPE（141），整条管道判失败；改为 `grep -a -c` 读完整个 dex 再比较计数。
+   同类修正：检查字符串从外层类描述符改为子串 `com/jieqi/link/JieqiLinkPlugin`（dex 里真正存在的形态是
+   匿名内部类 `Lcom/jieqi/link/JieqiLinkPlugin$N;` 与源码名串）。
+3. **大厅页脚溢出**：最初页脚说明文字在 450 设计宽度下被面板裁切；改为短版本标识 `揭棋联机 · v1.10.0`，
+   并把联机步骤移入「怎么联机」说明面板。
+4. **离线「等待对手」提示措辞**：`COLOR_NAME` 自带「方」字导致「执红方先行」；联机回合提示改为显式
+   `红 / 黑 + 方`，`online-viewmodel` 单测钉住文案。
+5. **联机冒烟脚本自身两处问题**（不是产品缺陷）：起步回合断言误把「红先」写成等于客机执色（房主随机
+   执子为红时必挂）；换色后再来一局里客机退出按认输，胜方应是**换色后的房主执色**而非常量。均已改为按
+   当前会话执色断言，并连跑通过。
+6. **测试种子来源**：`net-shadow` 的整局与篡改用例最初用固定种子建局却给 `verifyFinal` 随机 nonce，必然
+   重放非法；改为先抽 nonce、由 `deriveDealSeed(hostNonce, guestNonce)` 建局，与线上流程一致。
+
+### 17.4 签名 APK（1.10.0 / versionCode 30）
+
+```bash
+./build-android-release.sh --skip-web     # 先 pnpm run build；脚本每次重装本地插件
+./scripts/verify-release.sh release/jieqi-1.10.0-release.apk --expect-version 1.10.0 --expect-code 30
+```
+
+| 项目 | 结果 |
+| --- | --- |
+| 文件 | `release/jieqi-1.10.0-release.apk` — 18,068,783 B（17.23 MB） |
+| SHA-256 | `cb74f98c5e530b0385c27ecfdca8dbc5f80409de2987c5526a797e09c5a666db` |
+| badging | versionName **1.10.0** / versionCode **30** / package `com.jieqi.game` |
+| 签名 | V2 有效；证书 `CN=JieQi, OU=Games, O=JieQi, L=Guangzhou, ST=Guangdong, C=CN`，SHA-256 `b0ec2bcd…89c9`（与 1.7–1.9 同证书） |
+| 权限 | `INTERNET`、`ACCESS_NETWORK_STATE`、`BLUETOOTH`（maxSdk 30）、`BLUETOOTH_CONNECT`、`BLUETOOTH_ADVERTISE` 均在；**无** `BLUETOOTH_SCAN` |
+| 原生插件 | `com/jieqi/link/JieqiLinkPlugin` 已编译进 `classes.dex`；`cordova/config.xml` 由脚本重写为 1.10.0 / 30 |
+| 包内 web | `assets/www` 25 项；`index.html` 3,530 B；`assets/www/assets/index-BKkiG3M8.js` 1,858,687 B；版本串 `1.10.0` 与「揭棋 / 标准 / 混斗 / 迷雾 / 联机对战 / 局域网对战 / 蓝牙对战」全部命中 |
+| 结论 | `verify-release.sh` **PASS** |
+
+### 17.5 Android 模拟器实测（API 36 / AVD `pmvvm_api36` / 1080×2400）
+
+安装最终签名 APK（`adb install -r`），经 WebView devtools 原始 CDP 驱动真实触摸，并配合宿主机
+`adb forward` 上的**原始 TCP 客机**（独立 Node `net.Socket`）实测原生传输：
+
+| # | 检查 | 结果 |
+| --- | --- | --- |
+| 1 | WebView `version` 报告 1.10.0；开始页出现「联机对战」 | 通过 |
+| 2 | 开始页到达（首次引导用真实触摸关闭） |
+| 3 | 原生插件桥存在全部 14 个方法（`watch / startLanHost / discoverLan / joinLan / send / dropPeer / stop / btStatus / btRequestPermissions / btRequestEnable / btRequestDiscoverable / btOpenSettings / startBtHost / joinBt`） | 通过 |
+| 4 | 蓝牙状态回包结构正确（模拟器：`available:true, enabled:false, permission:"missing", devices:[]`） | 通过 |
+| 5 | 开始页 → 联机大厅（真实触摸），检测到 `lanSupported / btSupported` 均为真 | 通过 |
+| 6 | 房主选混斗、强制执红、创建 LAN 房间；等待页显示本机 IPv4 端点 `10.0.2.15:44721` / `10.0.2.16:44721` | 通过 |
+| 7 | 原生 UDP 发现（同机）返回 2 个房间，载荷 `{app:"jieqi", proto:1, port:44721, mode:"mixed", name:"揭棋房间"}` | 通过 |
+| 8 | 宿主机原始 TCP 客机连接 `adb forward tcp → tcp:44721`，发 `join`；房主大厅弹出加入请求（真实触摸「接受」） | 通过 |
+| 9 | 客机收到 `welcome`：64 位 hex commit、`mode:"mixed"`、`hostColor:"red"` | 通过 |
+| 10 | 客机发 `hello(guestNonce)` 后收到 `start`：`yourColor:"black"`、30 枚暗子、**隐藏子无 `kind` 字段**、混斗颜色均为半场占位色 | 通过 |
+| 11 | 房主经大厅交接进入对局：角色 `host`、模式 `mixed`、执红且轮到自己、无忙碌态 | 通过 |
+| 12 | 真实触摸点选起点 / 终点走子：客机经 TCP 收到脱敏 `move`（seq 1、`color:"red"`、`wasHidden:true`、含 `revealedKind`）；房主棋盘 ply=1 | 通过 |
+| 13 | 真实触摸「认输 → 确定」：客机收到 `over`（winner black / kind resign）与 `final` 披露（32 位 hex `hostNonce` + 整数 `finalKey.h1/h2`） | 通过 |
+| 14 | 房主结算面板出现（`resultAgain` 可点），`online.verification === "host"` | 通过 |
+| 15 | 「返回菜单」回到开始页，客机收到 `bye` 或连接关闭；本地人机战绩 0 → 0 不变 | 通过 |
+| 16 | 蓝牙入口：选蓝牙 → 创建配置页在未授权 / 未开启状态下拒绝建房（步骤留在 `hostConfig`） | 通过 |
+| 17 | 硬件返回键逐级退栈 → 回到开始页 | 通过 |
+| 18 | 全程页面异常 / 控制台错误 0 条 | 通过 |
+
+截图（`adb exec-out screencap`，WebView 的 `Page.captureScreenshot` 抓不到 WebGL 合成层）：本机等待页、
+加入请求、混斗对局与结算面板均正常；大厅页脚为 `揭棋联机 · v1.10.0`。
+
+### 17.6 边界与未覆盖项
+
+- **模拟器没有第二台物理蓝牙设备**：RFCOMM 服务端 / 客户端、运行时权限、允许被发现、已配对列表的代码路径
+  已随 APK 编译并接线，权限与门控在模拟器上验证（`available:true / enabled:false / permission:"missing"`），
+  但**未在两台真机之间完成一次真实蓝牙对局**；局域网在模拟器上以「UDP 本机发现 + 宿主机原始 TCP 客机」
+  验证了原生套接字与握手/广播/披露全链路，**未在两台物理手机上实测**。双页开发链路（BroadcastChannel）
+  完整跑通了包含整局走子、认输、再来一局、退出的 26 条检查。
+- **联机信任边界**：房主是唯一权威，局中可作恶（给错公开结果）；终局 commit-reveal 仅防「终局改谱 / 换种子」，
+  不防房主从一开始就按错误规则行棋；迷雾模式沿用单机信任边界，不作为防作弊对局环境。
+- **范围外**：局中重连、观战、聊天、和棋、悔棋、提示；BLE；跨网段 / 互联网；自动更新。

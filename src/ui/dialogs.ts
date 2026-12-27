@@ -536,6 +536,12 @@ export interface ResultDialogData {
   recordLine: string;
   /** e.g. `当前连胜 2 · 最长连胜 4`。 */
   streakLine: string;
+  /** 联机对局：对手称呼（默认“电脑”）。 */
+  opponentLabel?: string;
+  /** 再战按钮文案（默认“再来一局（重新定先后）”）。 */
+  againLabel?: string;
+  /** 额外一行说明（联机：终局校验 / 连接方式）。 */
+  extraLine?: string;
 }
 
 export interface ResultDialogOptions {
@@ -598,7 +604,7 @@ export function openResultDialog(
           });
           Row({ width: 'fill', alignItems: 'center', gap: 8 }, () => {
             Text('吃子', { size: 'xs', tone: 'muted', width: 44 });
-            Text(`你 ${data.captures.player} 枚 · 电脑 ${data.captures.ai} 枚`, {
+            Text(`你 ${data.captures.player} 枚 · ${data.opponentLabel ?? '电脑'} ${data.captures.ai} 枚`, {
               size: 'sm',
               name: 'resultCaptures',
             });
@@ -610,6 +616,9 @@ export function openResultDialog(
           () => {
             Text(data.recordLine, { size: 'xs', tone: 'default', wrap: true, name: 'resultRecord' });
             Text(data.streakLine, { size: 'xs', tone: 'muted', wrap: true, name: 'resultStreak' });
+            if (data.extraLine) {
+              Text(data.extraLine, { size: 'xs', tone: 'muted', wrap: true, name: 'resultExtra' });
+            }
           },
         );
         Divider({});
@@ -619,7 +628,7 @@ export function openResultDialog(
             size: 'lg',
             width: 'fill',
             name: 'resultAgain',
-            label: '再来一局（重新定先后）',
+            label: data.againLabel ?? '再来一局（重新定先后）',
             onClick: () => close(options.onAgain),
           });
           Row({ width: 'fill', gap: 8, alignItems: 'center' }, () => {

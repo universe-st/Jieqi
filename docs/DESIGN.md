@@ -495,3 +495,99 @@ src/
   没有"跳过"按钮 —— 颜色是靠一次看得见的抽签定的，能跳过就等于能反复摇到满意为止。
 
 ---
+
+## 9. 联机对战（1.10）
+
+**目标**：两台手机在不经过服务器的情况下对弈，局域网（同一 Wi-Fi）优先，其次蓝牙经典（已配对设备）。
+Android 是唯一正式目标；Web 生产构建不提供联机传输，只有 Vite 开发模式下的 BroadcastChannel 传输用于
+双页面自测。
+
+### 9.1 拓扑与信任模型
+
+- **房主权威**：只有房主运行权威 `JieqiGame`；客机运行一个影子 `JieqiGame`（`src/net/shadow.ts`）。
+  房主为每一步生成 `MoveEvent`，按客机视角脱敏后广播；客机的着法只是 intent，由房主校验（阶段 → 行棋方 →
+  手数 → `isSelectable` → `apply`）后才生效。
+- **不是防作弊对局服务器**：没有账号、没有裁判。房主可以在局中故意算错或给出错误的公开结果；
+  终局 commit-reveal 只保证「房主没有在终局改谱或换发牌种子」这一件事。
+- **客机影子引擎只拿到该拿的信息**：脱敏后的发牌（暗子只有 `homeKind` 与占位 `kind`；混斗里暗子的颜色
+  也换成格位占位色）+ 每一步的公开揭示 +「吃暗子只有吃子方收到真值」。影子引擎用
+  `apply(move, observed)` 推进；合法着法数、回合、终局判定与房主逐手比对（`test/net-shadow.test.ts` 用随机整局
+  跑三种模式 × 两端执色验证），不一致就向房主请求整盘 `state` 快照重新同步。
+
+### 9.2 线上协议（`src/net/protocol.ts` / `commit.ts`）
+
+一行一个 JSON（NDJSON），`{ "v": 1, "t": "<类型>", … }`；单行上限 `MAX_FRAME_CHARS = 65536`，两端严格校验
+每个字段的类型与取值范围，任何多余/越界字段都按协议错误处理。
+
+| 方向 | 类型 | 内容 |
+| --- | --- | --- |
+| 客→房 | `join` | `appVersion`；版本不一致或房间占用回 `refuse`（`protocol` / `declined` / `busy`） |
+| 房→客 | `welcome` | `appVersion`、`mode`、`hostColor`、`commit = SHA-256("jieqi-commit-v1\|hostNonce")` |
+| 客→房 | `hello` | `guestNonce`（双方 128-bit hex；种子 = `deriveDealSeed(hostNonce, guestNonce)`） |
+| 房→客 | `start` | `yourColor`、`hostColor`、`mode`、`idlePlies`、`initial`（脱敏发牌） |
+| 客→房 | `intent` | `id`、`kind: move \| resign`；着法带 `ply` 与 `move` |
+| 房→客 | `move` | `seq`（走子后手数）、脱敏后的 `event`、`ackId?`（回执给哪条 intent）、`final?`（终局披露） |
+| 房→客 | `reject` | `id`、`reason: stale \| notYourTurn \| illegal \| gameOver` |
+| 房→客 | `over` | `result`、`final`（认输 / 客机离线的终局路径） |
+| 客→房 | `syncRequest` | `afterSeq`；房主回 `state`（`seq`、已脱敏的全部事件、`result`、`final?`） |
+| 房→客 | `state` | 整盘快照，用于客机重建影子棋局 |
+| 双方 | `rematchOffer` / `rematchAccept` / `rematchDecline` | `from`；接受后房主在同一连接上重新 `welcome → hello → start` 并**交换执色** |
+| 双方 | `ping` / `pong` / `bye` | 心跳与告别 |
+
+**终局披露 `final`**：`{ result, hostNonce, finalKey }`。客机用 `welcome` 里的 `commit` 校验 `hostNonce`，
+再用双方 nonce 推出种子重建一副**全新的 `JieqiGame`**，按房主广播过的 `move` 列表逐手重放，核对终局
+Zobrist 键与 `result`；认输 / 一方离线这类无棋谱终局以重放键核对后采用 `final.result` 的文案。
+客机只有在校验通过后才把 `game` / `initialBoard` 换成全量真值的重建结果（`verification = 'ok'`），
+失败则保留影子棋局并用 `failed` 标记在结算面板明示「终局校验未通过」。房主侧 `verification = 'host'`。
+
+**脱敏规则（`src/net/redact.ts`）**：`maskedDealFromBoard` 去掉暗子的 `kind`（混斗里颜色改为格位占位色）；
+`redactEventFor` 只保留公开揭示，暗子被吃时非吃子方得到 `kind: 'P'`；`observedFromWire` 把收到的落子
+还原成影子引擎的 `ObservedMove`。标准 / 混斗 / 迷雾三种模式共用这一条边界；迷雾的可见性过滤仍由
+显示层（`GameScene` 的 `fogVisible` 与 `ReplayTrack`）负责。规则合法性（含迷雾的将帅照面、一骑讨判定）
+只依赖位置、颜色与视野，不依赖暗子真身，因此影子引擎与权威引擎的合法着法集合逐手一致。
+
+### 9.3 会话（`src/net/host.ts` / `guest.ts` / `session.ts`）
+
+- 两个会话实现同一个 `OnlineSession` 接口，场景只读 `game / initialBoard / mode / myColor / result /
+  verification / peerPresent`，不再区分传输类型。
+- **心跳**：每 `pingMs` 发 `ping`，超过 `timeoutMs` 没收到对方任何消息即判定断线（默认 5s / 20s）。
+  App 退后台时暂停发送；回到前台时客机立即发 `syncRequest` 补齐错过的画面。
+- **断线语义**：对局中房主侧超时或客机断开 → 房主判胜并记「对方已断开，超时判负」；客机侧断开 → 只提示
+  「与房主的连接已断开，对局已结束」，不编造胜负。认输 intent 失败或回执被拒绝时棋盘解锁、状态栏说明原因，
+  并自动请求重同步。
+- **离场**：对局中退出菜单 / 返回 / 硬退都按认输处理并发送 `bye`；终局后退出只是告别。
+- **再来一局**：任一方在结算面板发起邀请，对方在弹窗里接受 / 拒绝（返回键与遮罩关闭视为拒绝）；接受后
+  同一连接重新握手、交换执色、`game / initialBoard / verification` 全部重置。
+
+### 9.4 原生传输（`cordova-plugins/jieqi-link`）
+
+`JieqiLinkPlugin.java`（Android，无第三方依赖）通过一个 `watch` 事件通道向 Web 层交付
+`peer / message / closed`（按连接 id 区分，因此第二个敲门者能被正常地回 `busy` 而不是被静默丢弃）：
+
+- **TCP 房主**：监听 `44721`（被占用时退回临时端口并在结果里返回真实端口）；每个连接一个
+  `LineConnection` 读线程，按 `\n` 切帧、单行上限 64 KiB、超限或非法帧关闭连接；写端同步。
+- **UDP 发现**：房主在 `44722` 应答 `{app:"jieqi", proto:1, probe:1}`，回
+  `{port, mode, name}`；客机向 `255.255.255.255` 与每个网卡的广播地址各发一次探测，收集约 1.2s 后去重。
+  发现失败不影响手动输入 `IP:端口`。
+- **蓝牙经典 RFCOMM**：固定服务 UUID `7b1f6c4a-3d2e-4f5a-9c8b-1a2b3c4d5e6f`，服务名 `JieQi`；
+  房主 `listenUsingRfcommWithServiceRecord`，客机连接**系统已配对**设备。只申请
+  `BLUETOOTH_CONNECT` 与 `BLUETOOTH_ADVERTISE`（Android 12+ 运行时权限，旧系统用安装期 `BLUETOOTH` /
+  `BLUETOOTH_ADMIN`），**不申请** `BLUETOOTH_SCAN`，不做 BLE 扫描；房主可请求系统「允许被发现」300 秒。
+- **权限与开关**：插件提供 `btStatus / btRequestPermissions / btRequestEnable / btRequestDiscoverable /
+  btOpenSettings / btStatus.devices`；大厅在权限缺失、蓝牙关闭、设备不支持时分别给出按钮与说明，
+  模拟器无蓝牙适配器时禁用蓝牙入口。
+- **Web 适配层**（`src/platform/link.ts` / `link-dev.ts`）：原生插件存在时用 `NativeChannel` 把连接 id
+  映射成 `LinkTransport`，并缓存客机连接在 `claimClient` 之前可能先到的消息；Vite 开发模式用
+  BroadcastChannel 模拟发现 / 加入 / 点对点线路（仅在开发模式动态加载，生产包不含）。
+
+### 9.5 界面与对局差异
+
+- 开始页「开始对局」右侧新增「联机对战」；大厅 `OnlineLobbyScene` 有五步（选择方式 → 创建配置 →
+  等待 / 加入局域网 / 加入蓝牙），提供玩法与执子选择、本机地址展示、自动扫描房间、手动输入地址、
+  已配对设备列表、加入请求的接受 / 拒绝。
+- `GameViewModel` 增加 `online / linkKind / awaitingHost`：文案把「电脑」换成「对手」（`aiName`、状态栏、
+  将军横幅）；难度按钮换成联机方式徽标；悔棋 / 提示隐藏；新局隐藏；认输在等待房主时禁用。
+- 对局中不提供悔棋、提示、和棋、观战、聊天与局中重连；联机对局**不写入本地人机战绩**（难度与连胜
+  保持纯 PvE 含义），结算面板显示「联机对局 · 不计入本地人机战绩」与终局校验结果。
+- 结算面板的「再来一局」在联机下变成「再来一局（交换执色）」；复盘回放复用同一套 `ReplayTrack`，
+  客机在终局校验通过后回放的是重建后的全量真相棋局。

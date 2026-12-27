@@ -182,6 +182,14 @@ else
   echo "  already added"
 fi
 
+# The LAN / Bluetooth transport ships as a local Cordova plugin under cordova-plugins/jieqi-link.
+# cordova/plugins and cordova/platforms are generated (git-ignored), so reinstall it on every build
+# from the tracked source — that also guarantees a changed Java source never leaves a stale copy in
+# platforms/android. The relative spec keeps cordova/package.json's file:../cordova-plugins path stable.
+step "Installing the local link plugin (LAN + Bluetooth)"
+( cd "$CORDOVA_DIR" && "$CORDOVA" plugin rm jieqi-link >/dev/null 2>&1 || true )
+( cd "$CORDOVA_DIR" && "$CORDOVA" plugin add ../cordova-plugins/jieqi-link )
+
 # ---------------------------------------------------------------------------------------------
 # 4. Signing material
 # ---------------------------------------------------------------------------------------------

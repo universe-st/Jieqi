@@ -15,6 +15,12 @@
   "cordova": {
     "platforms": [
       "android"
-    ]
+    ],
+    "plugins": {
+      "jieqi-link": {}
+    }
+  },
+  "devDependencies": {
+    "jieqi-link": "file:../cordova-plugins/jieqi-link"
   }
 }

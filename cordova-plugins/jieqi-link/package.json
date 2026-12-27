@@ -1,0 +1,20 @@
+{
+  "name": "jieqi-link",
+  "version": "1.0.0",
+  "description": "LAN (TCP + UDP discovery) and Bluetooth Classic RFCOMM transport for JieQi",
+  "cordova": {
+    "id": "jieqi-link",
+    "platforms": [
+      "android"
+    ]
+  },
+  "keywords": [
+    "cordova",
+    "android",
+    "jieqi",
+    "lan",
+    "bluetooth"
+  ],
+  "author": "JieQi",
+  "license": "MIT"
+}

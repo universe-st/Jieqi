@@ -3,6 +3,61 @@
 本项目所有版本均出自同一份签名密钥（证书 SHA-256 `b0ec2bcd…89c9`）。
 详细验收读数见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。
 
+## [1.10.0] — 2026-12-27（局域网 / 蓝牙联机对战）
+
+**两台手机，同一 Wi-Fi 或已配对的蓝牙，面对面下完一局揭棋**
+
+- **联机大厅**：开始页「开始对局」右侧新增「联机对战」；`OnlineLobbyScene` 五步完成建房 / 加入：
+  选择方式（局域网 / 蓝牙）→ 房主选玩法（标准 / 混斗 / 迷雾）与执子（红 / 黑 / 随机）→ 创建并等待 →
+  客机自动搜索同一 Wi-Fi 下的房间或手动输入 `IP:端口` / 在已配对蓝牙设备里选择 → 房主接受后开局。
+  房主等待页显示本机地址，可随时取消房间；有人敲门时弹出接受 / 拒绝面板。
+- **局域网（原生 TCP + UDP 发现）**：本地 Cordova 插件 `cordova-plugins/jieqi-link`
+  （`JieqiLinkPlugin.java` + `LineConnection.java`，无第三方依赖）：TCP 默认 `44721` 监听（被占用自动退回临时
+  端口并在结果里回传真实端口）；UDP `44722` 应答发现探测，客机向广播地址收集约 1.2 秒后去重；NDJSON 整行帧，
+  单行 64 KiB 上限，超限 / 非法帧断开；按连接 id 分发 `peer / message / closed`，第二个敲门者由协议层正常回
+  `busy`。
+- **蓝牙经典（RFCOMM）**：固定服务 UUID `7b1f6c4a-3d2e-4f5a-9c8b-1a2b3c4d5e6f`，只连接**系统已配对**设备；
+  房主可请求「允许被发现」300 秒，客机列出已配对设备。Android 12+ 只申请运行时权限
+  `BLUETOOTH_CONNECT` / `BLUETOOTH_ADVERTISE`，**不申请** `BLUETOOTH_SCAN`；旧系统沿用安装期 `BLUETOOTH` /
+  `BLUETOOTH_ADMIN`。大厅在「无适配器 / 未授权 / 蓝牙关闭」时分别给出说明、授权 / 开启 / 刷新按钮，
+  未就绪时拒绝创建蓝牙房间。
+- **房主权威 + 客机影子棋局**（`src/net`，纯 TS 可单测）：
+  - 发牌脱敏：暗子的真身永不上网；混斗里连颜色也换成半场占位色；吃暗子只有吃子方收到真值（R7）。
+  - 客机着法只是 intent，房主按 阶段 → 行棋方 → 手数 → 禁着规则 → 落子 校验后广播；客机用收到的公开揭示
+    推进自己的影子 `JieqiGame`，逐手核对合法着法集合 / 回合 / 将军 / 易主 / 一骑讨 / 终局；
+    回执被拒或校验不一致自动发 `syncRequest`，房主回整盘 `state` 快照重建。三模式 × 两队执色的随机整局
+    单测证明影子与权威逐手一致。
+  - **终局 commit-reveal**：`welcome` 带 `commit = SHA-256("jieqi-commit-v1|hostNonce")`，`hello` 回
+    `guestNonce`，发牌种子由双方 nonce 推出；终局 `final = { result, hostNonce, finalKey }`，客机验证 commit、
+    重建种子并从零重放全谱，核对终局 Zobrist 键与结果后才采用全量真相棋局；结算面板显示
+    「终局校验：通过 / 未通过 / 房主权威对局」。
+- **对局体验**：文案把「电脑」换成「对手」（对手面板 / 状态栏 / 将军与反将横幅）；联机时隐藏
+  难度 / 悔棋 / 提示 / 新局并禁用等待中的认输；客机提交着法后显示「等待房主确认…」；心跳 5s 一次、
+  20s 超时，退后台暂停、回前台立即重同步；对局中退出 / 返回 / 认输按认输处理并通知对方；客机掉线房主
+  判胜（「对方已断开」），房主掉线客机只如实提示「连接已断开」；终局后任一方可邀请「再来一局」，
+  接受后在同一连接上交换执色重开；**联机对局不计入本地人机战绩**（难度 / 连胜保持纯 PvE 含义）。
+- **验收探针**：`__JIEQI__.state().online`（角色 / 传输 / 执色 / 模式 / 终局校验 / 对方在线 / 等待房主）
+  与 `__JIEQI__.lobby()`（大厅步骤、错误、房间数、设备数、加入请求、本机地址）。
+- **工程**：新增 `src/net/{protocol,commit,redact,shadow,discovery,session,host,guest}.ts`、
+  `src/platform/{link,link-dev}.ts`、`src/scenes/OnlineLobbyScene.ts`、`src/app-version.ts`；
+  新增单测 39 条（commit 4 · protocol 4 · discovery 4 · shadow 10 · session 13 · app-version 2 ·
+  online-viewmodel 2），`pnpm test` 共 **18 文件 / 224 条全绿**；新增双页面联机冒烟
+  `scripts/ui-online-smoke.mjs`（`pnpm test:ui:online`，26 条检查：建房 / 发现 / 加入 / 接受、混斗 6 手、
+  认输、终局校验通过、再来一局换色、再走 2 手、中途退出按认输、本地战绩不变、0 页面错误）；
+  `verify-release.sh` 增加 5 项联机权限、`BLUETOOTH_SCAN` 缺席与原生插件 dex 类检查；
+  构建脚本每次从仓库重装本地插件并把权限合并进 manifest；GitHub Actions CI 增加双页面联机冒烟步骤。
+
+**签名 APK（1.10.0 / versionCode 30）**
+
+- `release/jieqi-1.10.0-release.apk` — **18,068,783 B（17.23 MB）**，SHA-256
+  `cb74f98c5e530b0385c27ecfdca8dbc5f80409de2987c5526a797e09c5a666db`；`verify-release.sh` **PASS**
+  （versionName 1.10.0 / versionCode 30、V2 签名、同一证书 `b0ec2bcd…89c9`、联机权限齐全、原生插件
+  已编译进 classes.dex、`assets/www/assets/index-BKkiG3M8.js` 1,858,687 B 含 1.10 文案）。
+- 模拟器（AVD `pmvvm_api36`，最终 APK）**18/18 项通过**：WebView 报告 version 1.10.0、原生插件桥接、
+  UDP 发现 2 个本机房间、宿主机原始 TCP 客机经 `adb forward` 完成 `join → welcome(commit) → hello → start`
+  （脱敏发牌 30 枚暗子且无 kind 字段）、真实触摸走子经 TCP 广播、认输收到 `over + final` 披露、
+  本地战绩不变、蓝牙未授权时拒绝建房、硬件返回键回到开始页；页面错误 0 条。
+
 ## [1.9.0] — 2026-12-27（复盘回放）
 
 **从开局播到终局，上一步 / 下一步，红方 / 黑方 / 全视角**
