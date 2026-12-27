@@ -623,12 +623,12 @@ export function openResultDialog(
             onClick: () => close(options.onAgain),
           });
           Row({ width: 'fill', gap: 8, alignItems: 'center' }, () => {
-            Button('复盘查看', {
+            Button('复盘回放', {
               variant: 'secondary',
               size: 'md',
               width: 148,
               name: 'resultReplay',
-              label: '复盘查看终局棋盘',
+              label: '复盘回放：逐步播放整局',
               onClick: () => close(options.onReplay),
             });
             Button('返回菜单', {

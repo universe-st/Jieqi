@@ -5,9 +5,17 @@
 
 ![对局](docs/screenshot.png)
 
-| 开始与选择玩法 | 结算与复盘 |
+| 开始与选择玩法 | 结算面板 |
 | --- | --- |
 | ![开始界面](docs/screenshot-start.png) | ![结算面板](docs/screenshot-result.png) |
+
+| 复盘回放 · 红方视角 | 复盘回放 · 黑方视角 | 复盘回放 · 全视角 |
+| --- | --- | --- |
+| ![红方视角](docs/screenshot-replay-red.png) | ![黑方视角](docs/screenshot-replay-black.png) | ![全视角](docs/screenshot-replay-full.png) |
+
+| 复盘回放 · 迷雾红方视角（此手不可见） | 复盘回放 · 迷雾全视角（同一手） |
+| --- | --- |
+| ![迷雾红方视角](docs/screenshot-replay-fog-red.png) | ![迷雾全视角](docs/screenshot-replay-fog-full.png) |
 
 揭棋的趣味在于**你连自己的子是什么都不知道**：开局除将帅外全部背面朝上随机摆放，走到哪一步
 才知道翻出来的是什么。所以这里的 AI 不是普通的象棋 AI —— 它必须在一个**信息集**上做决策。
@@ -25,7 +33,7 @@
 ```bash
 pnpm install --frozen-lockfile
 pnpm dev                          # http://127.0.0.1:5180
-pnpm test                         # 174 项规则 / AI / 统计 / 托盘单测
+pnpm test                         # 185 项规则 / AI / 统计 / 托盘 / 复盘回放单测
 pnpm test:ui                      # 系统 Chrome 驱动，4 个视口的真实交互冒烟
 pnpm selfplay -- --difficulty hard --opponent normal --games 2 --plies 140 --seed 1001
 ./build-android-release.sh        # 签名 release APK（见「Android 打包」）
@@ -38,12 +46,16 @@ pnpm selfplay -- --difficulty hard --opponent normal --games 2 --plies 140 --see
 - **信息集 AI 1.8**：阶段化评估（子力位置、王安全、车炮机动、兵形、协同与悬子、暗子错配）+ PVS /
   迭代加深 / 静态搜索 / 将军延伸 + **两阶段 PIMC 精确细化**；简单 / 普通 / 困难三档，固定种子可复现
 - **完整产品闭环**：首次「三步上手」引导、开始页直接选玩法、本地战绩与连胜、终局结算面板、
-  终局翻开 + 复盘查看、再来一局、提示箭头、思考进度条、棋谱按回合高亮
+  终局翻开 + **逐步复盘回放**、再来一局、提示箭头、思考进度条、棋谱按回合高亮
+- **复盘回放 1.9**：结算面板 →「复盘回放」进入专属回放工作区；从开局到终局逐步回放，
+  `开局 / 上一步 / 播放·暂停·重播 / 下一步 / 终局`（850ms 一步，终局自动停，终局播放自动从开局重播）；
+  **红方 / 黑方 / 全视角** 三视角：红/黑按该方当时所见（迷雾按该方视野，暗子保持暗面，未见落子不进棋谱、
+  不画上一步标记），全视角揭开全部暗子并显示全量棋谱；棋谱随当前步高亮并自动滚动
 - **手机原生体验**：触感反馈开关（`navigator.vibrate` + `VIBRATE` 权限）、Android 返回键分层处理、
   前后台切换自动暂停 / 恢复音乐与计时
 - **可感知的古风质感**：纯代码烘焙的漆木 / 水墨 UI、木纹棋盘、象牙棋子与宝相花暗子，发牌 / 抬起 /
   落子弹跳 / 翻子 / 吃子 / 终局花瓣动效；BGM 淡入淡出与暂停恢复、14 个音效、重绘的启动图标
-- **工程门禁**：174 项单测、4 视口浏览器冒烟、GitHub Actions CI、APK badging / 签名 / 包内版本校验脚本、
+- **工程门禁**：185 项单测、4 视口浏览器冒烟、GitHub Actions CI、APK badging / 签名 / 包内版本校验脚本、
   `selfplay` 基准 CLI
 
 ## 技术栈
@@ -66,11 +78,11 @@ src/debug     验收后门 window.__JIEQI__
 | 命令 | 用途 |
 | --- | --- |
 | `pnpm run typecheck` | TypeScript 严格类型检查 |
-| `pnpm test` | 174 项单测（`test/_scratch/**` 已从默认测试排除） |
+| `pnpm test` | 185 项单测（`test/_scratch/**` 已从默认测试排除） |
 | `pnpm test:ui` | 4 视口真实 Chrome 冒烟（可加 `-- --quick` 只跑桌面；截图默认在 `/tmp/jieqi-ui-smoke`） |
 | `pnpm selfplay -- --difficulty hard --opponent normal --games 2 --plies 140 --seed 1001` | 双档自对弈 / 耗时与节点基准 |
 | `pnpm run build` | Vite 生产构建到 `dist/` |
-| `pnpm verify:apk -- release/jieqi-1.8.0-release.apk --expect-version 1.8.0 --expect-code 28` | 校验 APK badging、签名与包内版本 |
+| `pnpm verify:apk -- release/jieqi-1.9.0-release.apk --expect-version 1.9.0 --expect-code 29` | 校验 APK badging、签名与包内版本 |
 
 ## Android 打包
 
@@ -80,7 +92,7 @@ src/debug     验收后门 window.__JIEQI__
 ./build-android-release.sh --debug    # 未签名 debug APK
 ```
 
-> **versionCode 跟着 package.json 走**：当前由 `"androidVersionCode": 28` 决定；每次发布同时提升
+> **versionCode 跟着 package.json 走**：当前由 `"androidVersionCode": 29` 决定；每次发布同时提升
 > `version` 与 `androidVersionCode`。重打旧版时用 `JIEQI_VERSION_NAME=1.7.1 JIEQI_VERSION_CODE=27 ./build-android-release.sh --skip-web`。
 > 构建脚本以 `pnpm install --frozen-lockfile` 安装依赖，不会在出包途中改写锁文件。
 >

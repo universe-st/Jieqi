@@ -99,7 +99,10 @@ export class BoardView {
    * never told: a `PieceView` is placed at a position and draws its own glyph upright, whichever side
    * of the board that position happens to be.
    */
-  private readonly flipped: boolean;
+  private flipped: boolean;
+  /** 楚河 · 汉界 for both orientations; switching flips which trio is visible (see {@link setFlipped}). */
+  private readonly riverNormal: Phaser.GameObjects.GameObject[];
+  private readonly riverFlipped: Phaser.GameObjects.GameObject[];
 
   private selection: number | null = null;
   private legalTargets: number[] = [];
@@ -132,6 +135,14 @@ export class BoardView {
     this.scene = scene;
     this.options = options;
     this.flipped = options.flipped === true;
+    this.riverNormal = riverLabels(scene, false);
+    this.riverFlipped = riverLabels(scene, true);
+    for (const label of this.riverFlipped) {
+      (label as Phaser.GameObjects.Text).setVisible(this.flipped);
+    }
+    for (const label of this.riverNormal) {
+      (label as Phaser.GameObjects.Text).setVisible(!this.flipped);
+    }
     // Created up front so the hit handler below can safely read `this.root` at click time.
     this.root = scene.add.container(x, y, []);
 
@@ -173,7 +184,8 @@ export class BoardView {
 
     this.root.add([
       boardImg,
-      ...riverLabels(scene, this.flipped),
+      ...this.riverNormal,
+      ...this.riverFlipped,
       this.checkGlow,
       this.markGfx,
       this.dangerLayer,
@@ -209,6 +221,25 @@ export class BoardView {
 
   get pieceCount(): number {
     return this.pieces.size;
+  }
+
+  /** How many piece views are currently drawn (pieces on fogged squares are not) — diagnostic. */
+  get visiblePieceCount(): number {
+    let count = 0;
+    for (const view of this.pieces.values()) if (view.visible) count += 1;
+    return count;
+  }
+
+  /** How many drawn piece views currently show a face — 全视角 makes this equal {@link visiblePieceCount}. */
+  get faceUpCount(): number {
+    let count = 0;
+    for (const view of this.pieces.values()) if (view.visible && !view.isHidden) count += 1;
+    return count;
+  }
+
+  /** True while the board is drawn from black's side. */
+  get orientationFlipped(): boolean {
+    return this.flipped;
   }
 
   /** True while a piece is in flight, being flipped, or being dealt. */
@@ -320,6 +351,75 @@ export class BoardView {
   /** True once the endgame reveal has been asked for. */
   get isOver(): boolean {
     return this.over;
+  }
+
+  /**
+   * 复盘回放: puts the picture on one recorded frame, with no move animation.
+   *
+   * A review can jump anywhere — a step back, a log-row jump, a perspective switch, or the tick of
+   * 播放 — so this is the deterministic "show exactly this state" entry point. `reconcile` makes the
+   * piece views agree with the snapshot (moving, spawning and destroying as needed); the highlights
+   * and mist are then set from the same frame, instantaneously, so rapid stepping can never pile up
+   * tweens or let a previous step's fog linger.
+   */
+  showFrame(
+    board: Board,
+    frame: {
+      flipped: boolean;
+      revealAll: boolean;
+      fog: ReadonlySet<number> | null;
+      lastMove: Move | null;
+      checkSquare: number | null;
+    },
+  ): void {
+    this.setFlipped(frame.flipped);
+    this.over = frame.revealAll;
+    this.setFog(frame.fog, true);
+    this.setSelection(null);
+    this.setLegalTargets([]);
+    this.setSendsCheck(new Set());
+    this.setDangerMarks([]);
+    this.lastMove = frame.lastMove;
+    this.checkSquare = frame.checkSquare;
+    this.scene.tweens.killTweensOf(this.checkGlow);
+    if (frame.checkSquare === null) {
+      this.checkGlow.setPosition(0, 0).setAlpha(0).setScale(1);
+    } else {
+      const local = this.local(frame.checkSquare);
+      this.checkGlow.setPosition(local.x, local.y).setAlpha(0.82).setScale(1);
+    }
+    this.redrawMarks();
+    this.reconcile(board, true);
+  }
+
+  /**
+   * Re-orients the board at runtime — how 复盘 switches between 红方 and 黑方 perspective.
+   *
+   * Only the picture turns: the engine's coordinates never move. Everything that was placed through
+   * `local()` is dropped here (fog tiles, legal-move rings, selection, last-move brackets, check glow)
+   * and the piece views are repositioned by the `reconcile` that {@link showFrame} runs next.
+   */
+  setFlipped(flipped: boolean): void {
+    if (this.flipped === flipped) return;
+    this.flipped = flipped;
+    for (const label of this.riverNormal) (label as Phaser.GameObjects.Text).setVisible(!flipped);
+    for (const label of this.riverFlipped) (label as Phaser.GameObjects.Text).setVisible(flipped);
+    this.clearFogLayer();
+    this.fogVisible = null;
+    for (const image of this.targets) {
+      this.scene.tweens.killTweensOf(image);
+      image.destroy();
+    }
+    this.targets.length = 0;
+    this.selection = null;
+    this.legalTargets = [];
+    this.dangerTargets = new Set();
+    this.sendsCheck = new Set();
+    this.lastMove = null;
+    this.checkSquare = null;
+    this.scene.tweens.killTweensOf(this.checkGlow);
+    this.checkGlow.setPosition(0, 0).setAlpha(0).setScale(1);
+    this.redrawMarks();
   }
 
   private spawn(board: Board, pieceId: number, square: number): PieceView {
@@ -534,7 +634,7 @@ export class BoardView {
    * or an undo from leaving a piece drawn on the wrong square — and it is cheap, because it only ever
    * touches what is already on the board.
    */
-  reconcile(board: Board): void {
+  reconcile(board: Board, instant = false): void {
     const seen = new Set<number>();
     for (let sq = 0; sq < SQUARES; sq++) {
       const piece = board.at(sq);
@@ -558,8 +658,11 @@ export class BoardView {
       // `view.visible` reflects the previous reconcile's fog verdict, so a hidden view that now stands
       // on a visible square is exactly "came out of the fog". The endgame reveal (fogVisible === null)
       // is excluded — it has its own full-board reveal animation.
-      const emerging = this.fogVisible !== null && !fogged && !view.visible;
-      if (emerging) {
+      const emerging = !instant && this.fogVisible !== null && !fogged && !view.visible;
+      if (instant) {
+        // 复盘 stepping is a jump, not a transition: no fade-in tweens to stack up under 播放.
+        view.setAlpha(dimmed ? REVEALED_ALPHA : 1).setVisible(!fogged);
+      } else if (emerging) {
         view.setVisible(true).setAlpha(0);
         this.scene.tweens.add({
           targets: view,
@@ -739,7 +842,7 @@ export class BoardView {
    * applies it at rest. `null` is the one exception: disabling fog happens at rest, so every piece
    * view is shown at once.
    */
-  setFog(visible: ReadonlySet<number> | null): void {
+  setFog(visible: ReadonlySet<number> | null, instant = false): void {
     this.fogVisible = visible;
     if (visible === null) {
       this.clearFogLayer();
@@ -747,7 +850,7 @@ export class BoardView {
       return;
     }
     for (let sq = 0; sq < SQUARES; sq++) {
-      this.setFogTile(sq, !visible.has(sq));
+      this.setFogTile(sq, !visible.has(sq), instant);
     }
     this.sweepFogParticles(visible);
   }
@@ -759,12 +862,17 @@ export class BoardView {
     return count;
   }
 
-  private setFogTile(square: number, show: boolean): void {
+  private setFogTile(square: number, show: boolean, instant = false): void {
     let tile = this.fogTiles[square];
     if (!show) {
       if (tile) {
+        this.scene.tweens.killTweensOf(tile);
+        if (instant) {
+          tile.destroy();
+          this.fogTiles[square] = null;
+          return;
+        }
         const fading = tile;
-        this.scene.tweens.killTweensOf(fading);
         this.scene.tweens.add({
           targets: fading,
           alpha: 0,
@@ -778,15 +886,22 @@ export class BoardView {
       }
       return;
     }
-    if (tile) return;
+    if (tile) {
+      if (instant) {
+        this.scene.tweens.killTweensOf(tile);
+        tile.setAlpha(1);
+      }
+      return;
+    }
     const local = this.local(square);
     tile = this.scene.add
       .image(local.x, local.y, TEX.fog)
       .setOrigin(0.5)
       .setDisplaySize(CELL * 1.08, CELL * 1.08)
-      .setAlpha(0);
+      .setAlpha(instant ? 1 : 0);
     this.fogLayer.add(tile);
     this.fogTiles[square] = tile;
+    if (instant) return;
     // Settle to fully opaque: a tile that never quite covers its square is a tile that leaks its
     // piece through the mist, which is exactly what the mode must not do. The mist's motion lives on
     // the wisps; the tile itself is a solid wall.

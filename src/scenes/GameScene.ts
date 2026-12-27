@@ -15,6 +15,7 @@
 
 import Phaser from 'phaser';
 import type { Widget } from '@phaser-mvvm/phaser';
+import type { ScrollView } from '@phaser-mvvm/widgets';
 import {
   Button,
   Column,
@@ -64,6 +65,12 @@ import { applyRenderScale } from '../ui/render-scale';
 import { CHIP_DISPLAY, TEX, buildTextures, chipTexture } from '../ui/textures';
 import { DIFFICULTY_LABEL, GameViewModel } from '../vm/GameViewModel';
 import { loadCaptureHint, loadDifficulty, saveCaptureHint, saveDifficulty } from '../vm/prefs';
+import {
+  REPLAY_PERSPECTIVES,
+  REPLAY_PERSPECTIVE_NAME,
+  ReplayTrack,
+  type ReplayPerspective,
+} from '../vm/replay';
 import { announceScreen } from './screen';
 import {
   captureLabel,
@@ -108,6 +115,16 @@ const TOP_BAR_HEIGHT = 132;
 /** Horizontal padding shared by the bottom HUD block and its thinking-progress bar. */
 const BOTTOM_PAD_X = 10;
 const PROGRESS_BAR_WIDTH = DESIGN_WIDTH - BOTTOM_PAD_X * 2;
+
+/** Debug names of the three perspective chips, in the order {@link REPLAY_PERSPECTIVES} lays them out. */
+const REPLAY_CHIP_NAME: Readonly<Record<ReplayPerspective, string>> = {
+  red: 'replayRed',
+  black: 'replayBlack',
+  full: 'replayFull',
+};
+
+/** Milliseconds between automatic steps while 播放 is running. */
+const REPLAY_STEP_MS = 850;
 
 export class GameScene extends Phaser.Scene {
   readonly vm = new GameViewModel();
@@ -164,6 +181,17 @@ export class GameScene extends Phaser.Scene {
   private hintTween: Phaser.Tweens.Tween | null = null;
   /** Cleanup for the native lifecycle bridge installed in `create()`. */
   private detachBridge: (() => void) | null = null;
+  // ---- 1.9: 复盘回放 ---------------------------------------------------------------------------
+  /**
+   * The board as it stood before this match's first move. The replay timeline is rebuilt from this
+   * snapshot plus the move events when 复盘 opens, so every step is the exact position that was played.
+   */
+  private replayInitial: Board | null = null;
+  private replayTrack: ReplayTrack | null = null;
+  /** The 播放 ticker; non-null exactly while auto-advance is running. */
+  private replayTimer: Phaser.Time.TimerEvent | null = null;
+  /** The move log's ScrollView (built in {@link buildBottom}); 复盘 keeps it following the current step. */
+  private logScroll: ScrollView | null = null;
 
   constructor() {
     super('game');
@@ -196,6 +224,10 @@ export class GameScene extends Phaser.Scene {
     this.clockStartedAt = 0;
     this.hintArrow = null;
     this.hintTween = null;
+    this.replayInitial = null;
+    this.replayTrack = null;
+    this.replayTimer = null;
+    this.logScroll = null;
   }
 
   /** Queues the soundtrack. The board art needs no loading — it is baked from code in `create()`. */
@@ -232,6 +264,7 @@ export class GameScene extends Phaser.Scene {
     this.events.once(Phaser.Scenes.Events.SHUTDOWN, () => {
       this.events.off(Phaser.Scenes.Events.POST_UPDATE, this.alignBoard, this);
       this.clearHintArrow();
+      this.pauseReplay();
       this.detachBridge?.();
       this.detachBridge = null;
     });
@@ -335,58 +368,171 @@ export class GameScene extends Phaser.Scene {
         padding: { left: 12, right: 12, top: 6, bottom: 5 },
       },
       () => {
-        Row({ width: 'fill', alignItems: 'center', gap: 6 }, () => {
-          Text('揭 棋', { size: 'lg', name: 'title' });
-          // 混斗 / 迷雾 change what a 暗子 *is* or what you can see, so the board says which game this
-          // is rather than leaving the player to work it out from the pieces.
-          Text(() => vm.modeBadge.value, { size: 'xs', tone: 'muted', name: 'modeBadge' });
-          Spacer({ flex: true });
-          // 难度 / 音量 stay one tap away; the difficulty button always shows the current level.
-          Button(() => DIFFICULTY_LABEL[vm.difficulty.value], {
-            size: 'sm',
-            variant: 'secondary',
-            width: 86,
-            name: 'difficultyButton',
-            label: '难度设置',
-            onClick: this.tap(() => this.openDifficultyDialog()),
-          });
-          Button(() => (this.audio.muted ? '静音' : '音量'), {
-            size: 'sm',
-            variant: 'secondary',
-            width: 86,
-            name: 'volumeButton',
-            label: '音量设置',
-            onClick: this.tap(() => this.openVolumeDialog()),
-          });
-        });
-
-        Panel(
+        // 对局进行时：标题行 + 对手面板。复盘时让位给回放控制条，两者同高，棋盘不会跳动。
+        Column(
           {
-            variant: 'surface',
-            radius: 10,
-            padding: { left: 10, right: 10, top: 3, bottom: 3 },
             width: 'fill',
             height: 'fill',
-            gap: 2,
+            gap: 5,
+            visible: () => !vm.reviewing.value,
+            name: 'playHeader',
           },
           () => {
             Row({ width: 'fill', alignItems: 'center', gap: 6 }, () => {
-              // The avatar follows the drawn colour: the computer is 红 whenever the player is 黑.
-              Image({
-                texture: () => (vm.ai.value === 'red' ? TEX.discRed : TEX.discBlack),
-                width: 24,
-                height: 24,
-                name: 'aiAvatar',
-              });
-              Text(() => vm.aiName.value, { size: 'md', name: 'aiName' });
+              Text('揭 棋', { size: 'lg', name: 'title' });
+              // 混斗 / 迷雾 change what a 暗子 *is* or what you can see, so the board says which game this
+              // is rather than leaving the player to work it out from the pieces.
+              Text(() => vm.modeBadge.value, { size: 'xs', tone: 'muted', name: 'modeBadge' });
               Spacer({ flex: true });
-              Text(() => vm.aiTrayLabel.value, { size: 'xs', tone: 'muted' });
+              // 难度 / 音量 stay one tap away; the difficulty button always shows the current level.
+              Button(() => DIFFICULTY_LABEL[vm.difficulty.value], {
+                size: 'sm',
+                variant: 'secondary',
+                width: 86,
+                name: 'difficultyButton',
+                label: '难度设置',
+                onClick: this.tap(() => this.openDifficultyDialog()),
+              });
+              Button(() => (this.audio.muted ? '静音' : '音量'), {
+                size: 'sm',
+                variant: 'secondary',
+                width: 86,
+                name: 'volumeButton',
+                label: '音量设置',
+                onClick: this.tap(() => this.openVolumeDialog()),
+              });
             });
-            this.trayStrip(() => vm.aiTray.value, 'aiTray', '暂无吃子');
+
+            Panel(
+              {
+                variant: 'surface',
+                radius: 10,
+                padding: { left: 10, right: 10, top: 3, bottom: 3 },
+                width: 'fill',
+                height: 'fill',
+                gap: 2,
+              },
+              () => {
+                Row({ width: 'fill', alignItems: 'center', gap: 6 }, () => {
+                  // The avatar follows the drawn colour: the computer is 红 whenever the player is 黑.
+                  Image({
+                    texture: () => (vm.ai.value === 'red' ? TEX.discRed : TEX.discBlack),
+                    width: 24,
+                    height: 24,
+                    name: 'aiAvatar',
+                  });
+                  Text(() => vm.aiName.value, { size: 'md', name: 'aiName' });
+                  Spacer({ flex: true });
+                  Text(() => vm.aiTrayLabel.value, { size: 'xs', tone: 'muted' });
+                });
+                this.trayStrip(() => vm.aiTray.value, 'aiTray', '暂无吃子');
+              },
+            );
           },
+        );
+        // 复盘回放控制条：视角切换 + 上一步/播放/下一步 + 当前着法说明。
+        Column(
+          {
+            width: 'fill',
+            height: 'fill',
+            gap: 5,
+            visible: () => vm.reviewing.value,
+            name: 'replayHeader',
+          },
+          () => this.buildReplayHeader(vm),
         );
       },
     );
+  }
+
+  /**
+   * 复盘回放的顶部控制条 (1.9): the three perspective chips, the transport buttons and a caption
+   * describing the move on screen. Lives in the slot the 对手面板 occupies during play, so folding
+   * the settlement panel into 复盘 swaps the header in place and the board never moves.
+   */
+  private buildReplayHeader(vm: GameViewModel): void {
+    Row({ width: 'fill', height: 44, gap: 6, alignItems: 'center' }, () => {
+      for (const perspective of REPLAY_PERSPECTIVES) {
+        Button(REPLAY_PERSPECTIVE_NAME[perspective], {
+          variant: () => (vm.replayPerspective.value === perspective ? 'primary' : 'secondary'),
+          size: 'sm',
+          height: 44,
+          grow: 1,
+          name: REPLAY_CHIP_NAME[perspective],
+          label: `${REPLAY_PERSPECTIVE_NAME[perspective]}视角`,
+          onClick: this.tap(() => this.setReplayPerspective(perspective)),
+        });
+      }
+      Text(() => vm.replayCounter.value, {
+        size: 'xs',
+        tone: 'muted',
+        width: 96,
+        align: 'center',
+        name: 'replayCounter',
+      });
+    });
+    Row({ width: 'fill', height: 46, gap: 4, alignItems: 'center' }, () => {
+      Button('开局', {
+        variant: 'secondary',
+        size: 'sm',
+        height: 46,
+        grow: 1,
+        name: 'replayStart',
+        label: '回到开局',
+        disabled: () => vm.replayAtStart.value,
+        onClick: this.tap(() => this.replayJumpTo(0)),
+      });
+      Button('上一步', {
+        variant: 'secondary',
+        size: 'sm',
+        height: 46,
+        grow: 1,
+        name: 'replayPrev',
+        label: '上一步',
+        disabled: () => vm.replayAtStart.value,
+        onClick: this.tap(() => this.replayStepBy(-1)),
+      });
+      Button(() => vm.replayPlayLabel.value, {
+        variant: 'primary',
+        size: 'sm',
+        height: 46,
+        width: 96,
+        name: 'replayPlay',
+        label: '播放或暂停复盘',
+        // A match resigned before its first move has no timeline to play; the transport starts disabled.
+        disabled: () => vm.replayTotal.value <= 0,
+        onClick: this.tap(() => this.toggleReplayPlay()),
+      });
+      Button('下一步', {
+        variant: 'secondary',
+        size: 'sm',
+        height: 46,
+        grow: 1,
+        name: 'replayNext',
+        label: '下一步',
+        disabled: () => vm.replayAtEnd.value,
+        onClick: this.tap(() => this.replayStepBy(1)),
+      });
+      Button('终局', {
+        variant: 'secondary',
+        size: 'sm',
+        height: 46,
+        grow: 1,
+        name: 'replayEnd',
+        label: '跳到终局',
+        disabled: () => vm.replayAtEnd.value,
+        onClick: this.tap(() => this.replayJumpTo(this.vm.replayTotal.value)),
+      });
+    });
+    Text(() => vm.replayCaption.value, {
+      size: 'xs',
+      tone: 'muted',
+      name: 'replayCaption',
+      width: 'fill',
+      height: 20,
+      maxLines: 1,
+      ellipsis: true,
+    });
   }
 
   private buildBottom(vm: GameViewModel): void {
@@ -399,7 +545,14 @@ export class GameScene extends Phaser.Scene {
       },
       () => {
         // ---- turn / thinking banner with visible progress --------------------------------------
-        Column({ width: 'fill', gap: 2, name: 'turnBanner' }, () => {
+        Column(
+          {
+            width: 'fill',
+            gap: 2,
+            name: 'turnBanner',
+            visible: () => !vm.reviewing.value,
+          },
+          () => {
           Row({ width: 'fill', alignItems: 'center', gap: 6 }, () => {
             Text(() => (vm.thinking.value ? '◐' : vm.finished.value ? '◆' : '●'), {
               size: 'xs',
@@ -437,7 +590,8 @@ export class GameScene extends Phaser.Scene {
             });
             Rect({ height: 6, grow: 1, color: C.woodDeep, alpha: 0.85, name: 'thinkingProgressTrack' });
           });
-        });
+          },
+        );
 
         // ---- the player's panel: identity, tray, status line -----------------------------------
         Panel(
@@ -447,6 +601,7 @@ export class GameScene extends Phaser.Scene {
             padding: { left: 10, right: 10, top: 3, bottom: 4 },
             width: 'fill',
             gap: 1,
+            visible: () => !vm.reviewing.value,
           },
           () => {
             Row({ width: 'fill', alignItems: 'center', gap: 6 }, () => {
@@ -567,7 +722,9 @@ export class GameScene extends Phaser.Scene {
             height: 'fill',
           },
           () => {
-            Scroll({ direction: 'vertical', width: 'fill', height: 'fill', name: 'logScroll' }, () => {
+            this.logScroll = Scroll(
+              { direction: 'vertical', width: 'fill', height: 'fill', name: 'logScroll' },
+              () => {
               List(
                 {
                   items: () => vm.moves.value,
@@ -603,7 +760,7 @@ export class GameScene extends Phaser.Scene {
                     Text(row.notation, {
                       size: 'sm',
                       tone: () =>
-                        row.index === vm.latestPly.value
+                        row.index === vm.activePly.value
                           ? 'warning'
                           : row.color === 'red'
                             ? 'default'
@@ -612,7 +769,8 @@ export class GameScene extends Phaser.Scene {
                   });
                 },
               );
-            });
+              },
+            );
           },
         );
       },
@@ -633,6 +791,8 @@ export class GameScene extends Phaser.Scene {
     // Phaser reuses the scene and the backdoor can call this while a result / confirm layer is open:
     // drop every layer, reset the match phase and start a fresh clock at the deal.
     this.closeModals();
+    this.pauseReplay();
+    this.replayTrack = null;
     this.matchEpoch += 1;
     this.phase = 'playing';
     this.recorded = false;
@@ -649,9 +809,14 @@ export class GameScene extends Phaser.Scene {
     this.vm.thinking.value = false;
     this.vm.thinkingProgress.value = 0;
     this.board.setLocked(false);
+    // 复盘 may have left the board turned to 黑方视角; a new match always draws from the player's end.
+    this.board.setFlipped(this.player === 'black');
     this.enter();
     try {
       this.jieqi = JieqiGame.create({ seed, mode: this.vm.mode.value });
+      // The replay timeline needs the dealt position, not the finished one: keep a copy before the
+      // first move (including the AI's opening move) can touch the board.
+      this.replayInitial = this.jieqi.board.clone();
       this.selected = null;
       this.legalForSelected = [];
       this.sendsCheck = new Set();
@@ -1340,6 +1505,8 @@ export class GameScene extends Phaser.Scene {
 
   private onAppPause(): void {
     this.pauseClock();
+    // 复盘播放跟着应用退到后台而暂停；回来时停在原处，由玩家决定要不要继续播放。
+    this.pauseReplay();
     this.audio.pause();
   }
 
@@ -1432,6 +1599,10 @@ export class GameScene extends Phaser.Scene {
     const result = this.jieqi?.result;
     if (!result || this.phase === 'leaving') return false;
     if (this.mvvm.modal.depth > 0) return false;
+    // Coming from 复盘回放 (possibly stopped at some earlier ply / another perspective): fold the
+    // replay back into the finished, fully revealed board before the settlement sheet opens.
+    const wasReview = this.phase === 'review';
+    if (wasReview) this.pauseReplay();
     const outcome = outcomeFor(result.winner, this.player);
     const stats = this.lastStats ?? summarize([]);
     const recordLine = this.lastRecordSaved
@@ -1441,6 +1612,10 @@ export class GameScene extends Phaser.Scene {
     const draw = outcome === 'draw';
     this.vm.reviewing.value = false;
     this.phase = 'result';
+    if (wasReview) {
+      this.restoreFinalBoard();
+      this.syncVm();
+    }
     openResultDialog(
       this.mvvm,
       {
@@ -1487,13 +1662,198 @@ export class GameScene extends Phaser.Scene {
     return true;
   }
 
-  /** 复盘：close the settlement panel, keep the revealed final board + move log; board stays locked. */
+  /**
+   * 复盘回放 (1.9): closes the settlement panel into the replay workspace.
+   *
+   * The timeline is rebuilt from the deal snapshot + the moves this match really played; the replay
+   * opens at the finished position in 全视角 (the same picture the endgame reveal just showed) and the
+   * board stays locked — stepping and 播放 only change which recorded frame is drawn, never the match.
+   */
   private enterReview(): void {
     if (this.phase === 'leaving' || !this.jieqi?.result) return;
     this.phase = 'review';
     this.vm.reviewing.value = true;
     this.clearHintArrow();
-    this.vm.status.value = `${this.jieqi.result.text} · 复盘查看中 · 所有暗子已翻开`;
+    this.pauseReplay();
+    const track = this.buildReplayTrack();
+    if (!track) return;
+    this.vm.replayTotal.value = track.total;
+    this.vm.replayPerspective.value = 'full';
+    this.vm.replayPly.value = track.total;
+    this.refreshReplayLog();
+    this.showReplayFrame();
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // 1.9: 复盘回放 — step / autoplay / perspective
+  // ---------------------------------------------------------------------------------------------
+
+  /** Rebuilds the review timeline from the deal snapshot and the moves this match actually played. */
+  private buildReplayTrack(): ReplayTrack | null {
+    if (!this.jieqi?.result) return null;
+    const events = this.jieqi.moveEvents;
+    const initial = this.replayInitial ?? (events.length === 0 ? this.jieqi.board.clone() : null);
+    if (!initial) return null;
+    this.replayTrack = ReplayTrack.build(initial, events, this.jieqi.mode);
+    return this.replayTrack;
+  }
+
+  /** Draws the frame currently selected in the ViewModel, through its perspective. */
+  private showReplayFrame(): void {
+    const track = this.replayTrack;
+    if (!track) return;
+    const frame = track.frame(this.vm.replayPly.value, this.vm.replayPerspective.value);
+    this.vm.replayPly.value = frame.ply;
+    this.board.showFrame(frame.board, {
+      flipped: frame.flipped,
+      revealAll: frame.revealAll,
+      fog: frame.fog,
+      lastMove: frame.lastMove,
+      checkSquare: frame.checkSquare,
+    });
+    this.vm.replayCaption.value = track.caption(frame.ply, frame.perspective);
+    this.vm.status.value = this.vm.replayCaption.value;
+  }
+
+  /** Replaces the move log with the rows this perspective would have written down and follows the step. */
+  private refreshReplayLog(): void {
+    const track = this.replayTrack;
+    if (!track) return;
+    this.vm.moves.value = track.logRows(this.vm.replayPerspective.value);
+    this.scrollLogToCurrent();
+  }
+
+  /** Keeps the highlighted row inside the log viewport while stepping or autoplaying. */
+  private scrollLogToCurrent(): void {
+    this.applyLogScroll();
+    // Folding the settlement panel into 复盘 swaps the header and grows the log viewport on the next
+    // layout pass; the scroll limits are only final after that, so re-apply once the frame settles.
+    // (The callback reads the *current* step, so a rapid burst of taps cannot scroll back to an old one.)
+    this.time.delayedCall(60, () => {
+      if (this.phase === 'review') this.applyLogScroll();
+    });
+  }
+
+  /** The log's ScrollView, captured when {@link buildBottom} built it. */
+  private logScrollView(): ScrollView | null {
+    return this.logScroll;
+  }
+
+  /** One scroll adjustment to the step currently selected. */
+  private applyLogScroll(): void {
+    const scroll = this.logScrollView();
+    if (!scroll) return;
+    const current = this.vm.replayPly.value;
+    if (current <= 0) {
+      scroll.setScrollOffset(0);
+      return;
+    }
+    const rows = this.vm.moves.value;
+    // Where the highlighted row sits in the (possibly gap-toothed) 迷雾 log; an unseen move falls back
+    // to the newest row before it so the view still follows the step.
+    let position = -1;
+    for (let i = 0; i < rows.length; i++) {
+      if ((rows[i] as { index: number }).index <= current) position = i;
+      else break;
+    }
+    if (position < 0) return;
+    const rowExtent = 26; // itemExtent (24) + container gap (2), matching the replay move List
+    const target = Math.max(0, position * rowExtent - rowExtent * 2);
+    const max = typeof scroll.maxOffset === 'number' ? scroll.maxOffset : target;
+    scroll.setScrollOffset(Math.min(target, max));
+  }
+
+  /** 红方 / 黑方 / 全视角 — switches whose eyes the replay is drawn through, keeping the step. */
+  private setReplayPerspective(perspective: ReplayPerspective): void {
+    if (this.phase !== 'review' || !this.replayTrack) return;
+    if (this.vm.replayPerspective.value === perspective) return;
+    this.vm.replayPerspective.value = perspective;
+    // Playback deliberately keeps running across a perspective switch: watching the same game through
+    // the other side's eyes is the point of the chips.
+    this.refreshReplayLog();
+    this.showReplayFrame();
+  }
+
+  /** Jumps to an exact ply (开局 / 终局), stopping automatic playback first. */
+  private replayJumpTo(ply: number): void {
+    if (this.phase !== 'review' || !this.replayTrack) return;
+    this.pauseReplay();
+    this.vm.replayPly.value = this.replayTrack.clamp(ply);
+    this.showReplayFrame();
+    this.scrollLogToCurrent();
+  }
+
+  /** 上一步 / 下一步: one ply, stopping automatic playback. */
+  private replayStepBy(delta: number): void {
+    if (this.phase !== 'review' || !this.replayTrack) return;
+    this.replayJumpTo(this.vm.replayPly.value + delta);
+  }
+
+  /** 播放 / 暂停 / 重播: at the final ply, 播放 rewinds to the opening first. */
+  private toggleReplayPlay(): void {
+    if (this.phase !== 'review' || !this.replayTrack) return;
+    if (this.vm.replayPlaying.value) {
+      this.pauseReplay();
+      return;
+    }
+    if (this.vm.replayTotal.value <= 0) return;
+    if (this.vm.replayAtEnd.value) {
+      this.vm.replayPly.value = 0;
+      this.showReplayFrame();
+      this.scrollLogToCurrent();
+    }
+    this.vm.replayPlaying.value = true;
+    this.stopReplayTimer();
+    this.replayTimer = this.time.addEvent({
+      delay: REPLAY_STEP_MS,
+      loop: true,
+      callback: () => this.replayTick(),
+    });
+  }
+
+  /** One tick of 播放: advance a single ply and stop when the final position is reached. */
+  private replayTick(): void {
+    if (this.phase !== 'review' || !this.vm.replayPlaying.value || !this.replayTrack) {
+      this.pauseReplay();
+      return;
+    }
+    if (this.vm.replayAtEnd.value) {
+      this.pauseReplay();
+      return;
+    }
+    this.vm.replayPly.value = Math.min(this.vm.replayTotal.value, this.vm.replayPly.value + 1);
+    this.showReplayFrame();
+    this.scrollLogToCurrent();
+    if (this.vm.replayAtEnd.value) this.pauseReplay();
+  }
+
+  /** Stops automatic playback (keeps the current step where it is). */
+  private pauseReplay(): void {
+    this.stopReplayTimer();
+    if (this.vm.replayPlaying.value) this.vm.replayPlaying.value = false;
+  }
+
+  private stopReplayTimer(): void {
+    if (this.replayTimer) {
+      this.replayTimer.remove(false);
+      this.replayTimer = null;
+    }
+  }
+
+  /**
+   * Puts the finished, fully revealed board back in the player's own orientation — what the board
+   * showed when the settlement panel first opened. Used when 复盘 folds back into 结算.
+   */
+  private restoreFinalBoard(): void {
+    const events = this.jieqi.moveEvents;
+    const last = events.at(-1)?.move ?? null;
+    this.board.showFrame(this.jieqi.board, {
+      flipped: this.player === 'black',
+      revealAll: true,
+      fog: null,
+      lastMove: last,
+      checkSquare: null,
+    });
   }
 
   /**
@@ -1502,6 +1862,9 @@ export class GameScene extends Phaser.Scene {
    */
   resetAfterProbe(): void {
     this.closeModals();
+    this.pauseReplay();
+    this.replayTrack = null;
+    this.vm.resetReplay();
     this.matchEpoch += 1;
     this.phase = 'playing';
     this.recorded = false;
@@ -1517,6 +1880,10 @@ export class GameScene extends Phaser.Scene {
     this.vm.thinking.value = false;
     this.vm.thinkingProgress.value = 0;
     this.board.setLocked(false);
+    // Same for a probe position: it is the opening of a new match played from the player's side.
+    this.board.setFlipped(this.player === 'black');
+    // A probe position is the opening position of whatever match gets played from here.
+    this.replayInitial = this.jieqi?.board.clone() ?? null;
   }
 
   /**
@@ -1721,6 +2088,7 @@ export class GameScene extends Phaser.Scene {
     this.phase = 'leaving';
     this.stopClock();
     this.clearHintArrow();
+    this.pauseReplay();
     // Drop any open layer first: the settlement panel may still be up when the backdoor calls this.
     // `phase` is already `leaving`, so the result panel's onClose cannot bounce us into review.
     this.closeModals();
@@ -1920,6 +2288,49 @@ export class GameScene extends Phaser.Scene {
   /** True while the finished board is being inspected with the settlement panel closed (复盘). */
   get isReviewing(): boolean {
     return this.phase === 'review';
+  }
+
+  /** True while the board is drawn from black's side — play: the drawn colour; 复盘: the perspective. */
+  get boardFlipped(): boolean {
+    return this.board.orientationFlipped;
+  }
+
+  /**
+   * Backdoor probe for 复盘回放: the step, perspective, playback and what the board is actually
+   * drawing right now, or `null` when the scene is not in review.
+   */
+  replayProbe(): {
+    active: boolean;
+    ply: number;
+    total: number;
+    perspective: ReplayPerspective;
+    playing: boolean;
+    flipped: boolean;
+    fogTiles: number;
+    visiblePieces: number;
+    faceUpCount: number;
+    caption: string;
+    logRows: number;
+    logOffset: number;
+    logMaxOffset: number;
+  } | null {
+    if (this.phase !== 'review' || !this.replayTrack) return null;
+    const scroll = this.logScrollView();
+    return {
+      active: true,
+      ply: this.vm.replayPly.value,
+      total: this.vm.replayTotal.value,
+      perspective: this.vm.replayPerspective.value,
+      playing: this.vm.replayPlaying.value,
+      flipped: this.board.orientationFlipped,
+      fogTiles: this.board.fogTileCount,
+      visiblePieces: this.board.visiblePieceCount,
+      faceUpCount: this.board.faceUpCount,
+      caption: this.vm.replayCaption.value,
+      logRows: this.vm.moves.value.length,
+      logOffset: scroll?.offset ?? -1,
+      logMaxOffset: scroll?.maxOffset ?? -1,
+    };
   }
 
   /** True while the gold hint arrow is drawn above the board. */

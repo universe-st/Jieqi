@@ -984,6 +984,72 @@ async function handleResultFlow(page, res, shot, cfg) {
   }
   await shot(page, '07-replay-board');
 
+  // 1.9 复盘回放: real clicks through the perspective chips and the step transport. Guarded by the
+  // backdoor's replay() probe so the same script still describes pre-1.9 builds it cannot drive.
+  const replayProbe = await page.evaluate(() => {
+    const b = window.__JIEQI__;
+    if (typeof b.replay !== 'function') return null;
+    try {
+      return { probe: b.replay(), widgets: ['replayStart', 'replayNext', 'replayEnd', 'replayPrev', 'replayPlay', 'replayRed', 'replayBlack', 'replayFull'].filter((n) => b.widgetPoint(n) !== null) };
+    } catch {
+      return null;
+    }
+  });
+  if (replayProbe && replayProbe.probe) {
+    const before = replayProbe.probe;
+    if (before.total === 0) {
+      // A match resigned at ply 0 (e.g. after undoing the opening moves) has an empty but valid
+      // timeline: 复盘回放 must still open cleanly on the opening position, with no move log.
+      if (before.ply !== 0 || before.perspective !== 'full' || before.logRows !== 0) {
+        throw new Error(`复盘回放 on a 0-ply match is not the empty opening in 全视角: ${JSON.stringify(before)}`);
+      }
+      res.notes.push(`复盘回放: 0 手认输局 → 回放停在开局 (total=0, logRows=0, widgets [${replayProbe.widgets.join(', ')}])，步进断言跳过`);
+    } else {
+    if (before.ply !== before.total || before.perspective !== 'full') {
+      throw new Error(`复盘回放 did not open at the final ply in 全视角: ${JSON.stringify(before)}`);
+    }
+    const press = async (name) => {
+      const w = await getWidget(page, [name]);
+      if (!w) throw await selectorMiss(page, `复盘回放 control (${name})`, [name]);
+      await clickWidget(page, w);
+      await page.waitForTimeout(140);
+    };
+    const readReplay = () => page.evaluate(() => window.__JIEQI__.replay());
+
+    await press('replayStart');
+    let r = await readReplay();
+    if (r.ply !== 0) throw new Error(`replayStart did not jump to the opening: ${JSON.stringify(r)}`);
+    await press('replayNext');
+    r = await readReplay();
+    if (r.ply !== 1) throw new Error(`replayNext did not advance one ply: ${JSON.stringify(r)}`);
+    await press('replayPrev');
+    r = await readReplay();
+    if (r.ply !== 0) throw new Error(`replayPrev did not step back one ply: ${JSON.stringify(r)}`);
+
+    for (const [chip, perspective, flipped] of [
+      ['replayBlack', 'black', true],
+      ['replayRed', 'red', false],
+      ['replayFull', 'full', false],
+    ]) {
+      await press(chip);
+      r = await readReplay();
+      if (r.perspective !== perspective || r.flipped !== flipped) {
+        throw new Error(`${chip} did not switch to ${perspective} (flipped=${flipped}): ${JSON.stringify(r)}`);
+      }
+    }
+    await press('replayEnd');
+    r = await readReplay();
+    if (r.ply !== r.total) throw new Error(`replayEnd did not return to the final ply: ${JSON.stringify(r)}`);
+    await shot(page, '07c-replay-fog-or-full-final');
+    res.notes.push(
+      `复盘回放: 开局→0, 下一步→1, 上一步→0, 红/黑/全视角切换 (flipped), 终局→${r.total}; ` +
+        `probe widgets [${replayProbe.widgets.join(', ')}]`,
+    );
+    }
+  } else {
+    res.notes.push('no 1.9 replay() probe / replay controls on this build');
+  }
+
   // 2) 复盘 → 查看结算 (resultButton), with backdoor.openResult() as the documented fallback.
   let back = await getWidget(page, SELECTORS.resultBackToPanel);
   let backVia;

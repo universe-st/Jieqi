@@ -1222,3 +1222,88 @@ AVD `pmvvm_api36`（android-36 google_apis arm64-v8a，端口 emulator-5554）�
 **边界**：模拟器为软件 GPU / API 36，不代表真机帧率与触感强度；本轮未在实体手机上安装。宿主机网络对 Java 访问 Maven Central/Google Maven 的 TLS 握手不稳定，本次 Gradle 构建临时通过本机 `~/.gradle/init.d/jieqi-mirror.gradle` 指向阿里云镜像完成（该文件在仓库外，不属于提交内容）。
 
 下一版 versionCode 从 **29** 起。
+
+## 16. 1.9.0 — 复盘回放（2026-12-27）
+
+### 16.1 做了什么
+
+- **回放时间线（纯逻辑，`src/vm/replay.ts`）**：`ReplayTrack.build(initialBoard, events, mode)` 从发牌快照
+  （`GameScene` 在 `startNewGame` / `resetAfterProbe` 时克隆）出发，用与规则相同的 `Board.makeMove` 逐手重放，
+  得到 `0…total` 每手局面快照；迷雾模式下逐手记录红/黑各自在落子后能否看见落点（与实战 `visibleSquares` 同口径）。
+  `frame(ply, perspective)` 输出棋盘快照、朝向、是否全揭示、该视角的雾格集合、上一步标记、可见的将军格、
+  该步是否可见；`logRows(perspective)` 输出该视角棋谱；`caption(ply, perspective)` 输出现场说明。
+- **棋盘视图（`BoardView`）**：新增 `showFrame(board, frame)` —— 运行时切换朝向（`setFlipped`，楚河汉界两套标签互换、
+  雾层 / 选择 / 可走点 / 危险标记 / 将军光晕全部重建）、即时雾（`setFog(visible, true)`，瓦片不走淡入淡出）、
+  无补间 `reconcile(board, true)`；新增 `fogTileCount` / `visiblePieceCount` / `faceUpCount` / `orientationFlipped`
+  供验收探针读取实际画面。全视角复用 `over=true` 的半透明揭示语言（`REVEALED_ALPHA`）。
+- **界面（`GameScene` + `GameViewModel`）**：复盘态顶部 132px 由回放控制条占据 ——
+  第一行 `红方` / `黑方` / `全视角` 三个切换按钮 + `第 n / total 手`；第二行 `开局` / `上一步` /
+  `▶ 播放·⏸ 暂停·▶ 重播` / `下一步` / `终局`；第三行着法说明（单行省略）。底部对局横幅与双方面板隐藏，
+  棋谱面板撑满剩余高度并随当前步高亮 / 自动滚动（`setScrollOffset` 定位到当前行上方两行处）。
+  `查看结算` / `？` / `菜单` / `新局` 保留。播放定时器 850ms / 步，终局自停；终局按播放先回开局；切视角不打断播放；
+  上一步 / 下一步 / 开局 / 终局 / 打开结算 / 退后台 / 新局 / 场景关闭都会停表。
+- **回放与结算 / 新局**：`openResult()` 在 `phase === 'review'` 时先 `restoreFinalBoard()`（玩家朝向、终局全揭示、
+  无雾）并 `syncVm()` 还原玩家视角棋谱与托盘，再开结算；`enterReview()` 每次重建时间线并重置为终局 + 全视角；
+  `startNewGame` / `resetAfterProbe` 清空回放状态并把棋盘朝向重置为玩家执色。
+- **验收后门**：`window.__JIEQI__.replay()` 返回
+  `{ active, ply, total, perspective, playing, flipped, fogTiles, visiblePieces, faceUpCount, caption, logRows, logOffset, logMaxOffset }`
+  或 `null`；`state().flipped` 改为读取棋盘实际朝向（对局中等于玩家执黑，复盘中等于当前视角是否黑方）。
+
+### 16.2 测试与浏览器实测
+
+| 项 | 读数 |
+| ---- | -- |
+| 类型检查 | `pnpm run typecheck` 通过（0 错） |
+| 单元测试 | `pnpm test` — **11 文件 / 185 条全过**；新增 `test/replay.test.ts` 11 条（标准 / 混斗 / 迷雾逐手快照与真实对局一致、越界钳制、悔棋后 6 手时间线、三视角朝向、迷雾不可见落子与棋谱缺行、迷雾将军可见性、吃暗子 / 吃暗車文案、混斗易主文案、非迷雾无雾、visibleSquares 与时间线一致） |
+| Web 构建 | `pnpm run build` 通过：`dist/assets/index-C92e9WdC.js` 1,746.56 kB / gzip 473.26 kB；`dist/index.html` 3.53 kB |
+| 专项浏览器验收 | `test/_scratch/replay-verify.mjs`（dev server，450×900@2x，**53 条检查 ALL PASS**）：真实点击 `resultReplay` / `replayPrev`×2 / `replayStart` / `replayNext` / `replayRed` / `replayBlack` / `replayFull` / `replayEnd` / `replayPlay`；标准局复盘（32 手）与迷雾局复盘（终局 14 手，红方视角 5/14 条棋谱、发现不可见落子「迷雾中落子 · 此视角不可见」，同手全视角说明为「黑 暗象七進九 · 翻出炮」）；播放 2.2s 后自动前进 ≥2 手、暂停后 1.1s 步数不变、播到终局自停并显示「终局」、终局播放先回开局、播放中切红方保持播放；复盘中途 `查看结算` 恢复玩家朝向终局盘（`replay()===null`），再进回放重置为终局全视角；播放中 `newGame(777)` 后新局朝向按玩家执色（player=red → flipped=false）且回放探针清空；backdoor / console 错误 0 |
+| 四视口 UI 冒烟 | `pnpm test:ui`（自起 Vite dev server，4 视口真实鼠标全流程，含新增回放断言）：**4/4 PASS** — desktop 1280×900 54.9s、mobile 360×640 53.3s、390×844 53.0s、450×900 54.2s，全部 backdoor / console / page errors **0**。四个视口均在 `resultReplay` 后真实点击 `replayStart→0`、`replayNext→1`、`replayPrev→0`、`replayBlack/Red/Full`（校验 `perspective` 与 `flipped`）、`replayEnd→1`，随后 `resultButton→resultAgain` 流程照常通过。**0 手认输局**（悔棋回开局后认输）在第一轮冒烟中于 390×844 / 450×900 实际出现并暴露了 `replayPlay` 未禁用与断言过严；修复后脚本对 `total===0` 断言 `ply=0 / perspective=full / logRows=0` 并跳过步进；最终一轮四视口均为 ≥3 手局，走完完整步进断言 |
+| 截图 | `docs/screenshot-replay-red.png` / `-black.png` / `-full.png`（标准局第 11 / 48 手，600×1200，由真实浏览器 900×1800@2x 截屏压缩）；`docs/screenshot-replay-fog-red.png` / `-fog-full.png`（迷雾局第 2 / 23 手红方视角 vs 全视角） |
+
+**浏览器验收中修掉的问题**
+
+- 回放控制条第二行 5 个按钮最初带 `◀◀ 开局` / `下一步 ▶` 等符号文案，4 个汉字的自然宽度把「终局」挤出 450 设计宽度；
+  改为纯文字 `开局 / 上一步 / 下一步 / 终局` + 仅播放键带 `▶/⏸`，五个按钮等宽贴合。
+- 棋谱自动跟随最初用 `children.getByName('logScroll')` 查找 ScrollView 返回 null（ScrollView 不在可命名查找路径上），
+  且进入复盘的首帧棋谱视口尚未完成布局；改为在 `buildBottom` 直接保存 `ScrollView` 引用，并在 `scrollLogToCurrent`
+  立即应用后追加 60ms 的延时重定位（回调读取当前步，不会回滚到旧步骤）。复验 `logOffset === logMaxOffset`（终局）/ `0`（开局）。
+- 0 手认输局（悔棋回开局后认输）复盘时总时长为 0：`replayPlay` 增加 `total<=0` 禁用；`test:ui` 对 0 手局单独断言
+  空时间线（最终 4/4 视口的实测局均 >0 手，走了完整步进断言）。
+- 从黑方视角复盘直接 `newGame()` 复用同一 `BoardView` 时朝向会沿用黑方视角；`startNewGame` / `resetAfterProbe`
+  显式 `board.setFlipped(player === 'black')`，浏览器专项验收覆盖（player=red → flipped=false）。
+
+### 16.3 签名 APK（1.9.0 / versionCode 29）
+
+```
+./build-android-release.sh
+./scripts/verify-release.sh release/jieqi-1.9.0-release.apk --expect-version 1.9.0 --expect-code 29
+```
+
+| 读数 | 值 |
+| ---- | -- |
+| 产物 | `release/jieqi-1.9.0-release.apk`，**18,027,175 B（17.19 MB）** |
+| SHA-256 | `b1162e0f4f147ba013d94685237756af24f4932f899e7d7b958a3c34aba5ee09` |
+| badging | `com.jieqi.game`、versionName **1.9.0**、versionCode **29**、minSdk 24 / target 35、应用名 揭棋 |
+| 签名 | V2 通过，1 个签名者，证书 SHA-256 `b0ec2bcd45f35795709a390e248c2931a40304552a654c4b91cb3a89ba1089c9`（与 1.8.0 同一把密钥） |
+| 包内核对 | `assets/www` 23 项；`assets/www/assets/index-C92e9WdC.js` 1,746,569 B（已确认包含「复盘回放 / 迷雾中落子 / 此视角不可见 / 全视角 / 重播」等 1.9 文案）；`cordova/config.xml` 由脚本按 `package.json` 重写为 1.9.0 / 29；`verify-release.sh` **PASS** |
+
+### 16.4 Android 模拟器实测（AVD `pmvvm_api36`，最终 APK）
+
+`adb install -r release/jieqi-1.9.0-release.apk` → Success；冷启动 `am start -W` Status ok / TotalTime 2447 ms，
+`mCurrentFocus` 为 `com.jieqi.game/.MainActivity`。随后经 `adb forward tcp:9333 localabstract:webview_devtools_remote_8142`
+接 WebView 页面调试协议，以真实触摸事件（`Input.dispatchTouchEvent`）与硬件返回键驱动已安装 APK（`test/_scratch/apk-emulator-replay.mjs`）：
+
+| 检查 | 结果 |
+| ---- | -- |
+| 版本 / 首次引导 | 页面报告 version **1.9.0**；真实触摸 `tutorialClose` 关闭首次引导，抵达开始页 |
+| 对局与入口 | `startGame('standard')` → `newGame(20261227)` → 8 次 `aiPly('easy')`（模拟器 WebView 上共 16 手，26.8s）→ 认输 → 结算；真实触摸 `resultReplay` 进入复盘 |
+| 回放打开 | `{active:true, ply:16, total:16, perspective:'full', flipped:false, fogTiles:0, faceUpCount:26, visiblePieces:26}` |
+| 步进 | 真实触摸 `上一步`×2 → 14；`开局` → 0（说明「开局布阵 · 红方先行」）；`下一步` → 1 |
+| 三视角 | `红方` → perspective red / flipped false / 明子 3 of 32（未翻开的保持暗面）；`黑方` → perspective black / 棋盘翻转 / `state().flipped===true`；`全视角` → full / flipped false / 全部明子 |
+| 自动播放 | `终局` → 16；`播放` → 立即回 0 且 playing=true；2.4s 后 ply=3 且仍在播放；`暂停` → playing=false，1.2s 后仍为 4 |
+| 硬件返回键 | 复盘（暂停在第 4 手）按返回 → 结算面板，`replay()===null`；再按返回 → 重新进入复盘并重置为终局 16/16、全视角、未播放 |
+| 运行错误 | 后门收集 0 条；CDP `Runtime.exceptionThrown` / console error 0 条 |
+
+**边界**：模拟器为软件 GPU，不代表真机帧率 / 触感；本轮未在实体手机上安装。回放棋谱行本身不可点击跳转
+（跳转由 开局 / 上一步 / 下一步 / 终局 / 播放 完成）；红/黑视角展示的是该方在当时所见（终局按全视角查看全部暗子）；
+打包与镜像配置同 1.8.0（仓库外 `~/.gradle/init.d/jieqi-mirror.gradle` 不属于提交内容）。下一版 versionCode 从 **30** 起。

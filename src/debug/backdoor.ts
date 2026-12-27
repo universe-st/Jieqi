@@ -255,6 +255,27 @@ export interface Backdoor {
   openResult(): boolean;
   /** True while the finished board is inspected with the settlement panel closed. */
   isReviewing(): boolean;
+  /**
+   * 复盘回放 probe: the step on screen, perspective, playback state and what the board is really
+   * drawing, or `null` outside review. Note `state().ply` stays the finished game's move count; `ply`
+   * here is where the replay currently stands (0 = opening, `total` = finished game).
+   */
+  replay(): {
+    active: boolean;
+    ply: number;
+    total: number;
+    perspective: 'red' | 'black' | 'full';
+    playing: boolean;
+    flipped: boolean;
+    fogTiles: number;
+    visiblePieces: number;
+    faceUpCount: number;
+    caption: string;
+    /** Rows in the perspective-filtered move log, and where that log is scrolled to. */
+    logRows: number;
+    logOffset: number;
+    logMaxOffset: number;
+  } | null;
   /** 触感反馈 setting as persisted (`jieqi.haptics.v1`, default on). */
   hapticsEnabled(): boolean;
   /** Flips 触感反馈 and persists it — the programmatic twin of the `hapticsToggle` button. */
@@ -442,7 +463,7 @@ export function installBackdoor(game: Phaser.Game): Backdoor {
   };
 
   const api: Backdoor = {
-    version: '1.8.0',
+    version: '1.9.0',
 
     screen,
 
@@ -485,7 +506,7 @@ export function installBackdoor(game: Phaser.Game): Backdoor {
         ply: engine.ply,
         turn: board.side,
         player: s.playerColor,
-        flipped: s.playerColor === 'black',
+        flipped: s.boardFlipped,
         busy: s.isBusy,
         thinking: s.vm.thinking.value,
         result: engine.result
@@ -820,6 +841,10 @@ export function installBackdoor(game: Phaser.Game): Backdoor {
 
     isReviewing() {
       return gameScene()?.isReviewing ?? false;
+    },
+
+    replay() {
+      return gameScene()?.replayProbe() ?? null;
     },
 
     hapticsEnabled() {

@@ -15,6 +15,7 @@ import { computed, ref } from '@phaser-mvvm/core';
 import type { Difficulty } from '../ai';
 import type { GameResult } from '../core/rules';
 import { FIRST_MOVER, COLOR_NAME, MODE_NAME, other, type Color, type GameMode } from '../core/types';
+import type { ReplayPerspective } from './replay';
 import type { CapturedChip } from './tray';
 
 export interface MoveLogRow {
@@ -69,6 +70,19 @@ export class GameViewModel {
    * the board locked, so nothing here can start a new search or replay a sound.
    */
   readonly reviewing = ref(false);
+  /**
+   * 复盘回放 state — meaningful only while {@link reviewing} is true.
+   *
+   * `replayPly` is the position on screen (0 = opening, `replayTotal` = the finished game);
+   * `replayPerspective` chooses whose eyes the frame is drawn through (红方 / 黑方 / 全视角); and
+   * `replayPlaying` drives the 播放/暂停 button while the auto-advance timer is running.
+   */
+  readonly replayPly = ref(0);
+  readonly replayTotal = ref(0);
+  readonly replayPerspective = ref<ReplayPerspective>('full');
+  readonly replayPlaying = ref(false);
+  /** The caption under the replay controls: what the move on screen was, in this perspective's terms. */
+  readonly replayCaption = ref('');
 
   readonly difficultyLabel = computed(() => DIFFICULTY_LABEL[this.difficulty.value]);
   readonly modeLabel = computed(() => MODE_NAME[this.mode.value]);
@@ -113,6 +127,25 @@ export class GameViewModel {
   readonly isPlayersTurn = computed(() => this.turn.value === this.player.value);
   /** 1-based ply number of the latest visible move — the move log highlights that row. */
   readonly latestPly = computed(() => this.moves.value.at(-1)?.index ?? 0);
+  /**
+   * The ply the move log should highlight: the live latest move during a game, the step on screen
+   * while reviewing. Keeping it in one computed means the log row builder never has to ask which
+   * mode it is in.
+   */
+  readonly activePly = computed(() =>
+    this.reviewing.value ? this.replayPly.value : this.latestPly.value,
+  );
+  readonly replayAtStart = computed(() => this.replayPly.value <= 0);
+  readonly replayAtEnd = computed(() => this.replayPly.value >= this.replayTotal.value);
+  /** `第 12 / 48 手` — shown beside the perspective chips. */
+  readonly replayCounter = computed(
+    () => `第 ${this.replayPly.value} / ${this.replayTotal.value} 手`,
+  );
+  /** 播放 / 暂停 / 重播: the play button's label follows the playback state and where the step is. */
+  readonly replayPlayLabel = computed(() => {
+    if (this.replayPlaying.value) return '⏸ 暂停';
+    return this.replayAtEnd.value && this.replayTotal.value > 0 ? '▶ 重播' : '▶ 播放';
+  });
   /**
    * The headline of the turn banner: whose turn it is in plain player language, or that the computer
    * is thinking. Deliberately separate from {@link thinkingText}, which carries the percentage.
@@ -161,6 +194,16 @@ export class GameViewModel {
     this.hint.value = '';
     this.busy.value = false;
     this.reviewing.value = false;
+    this.resetReplay();
+  }
+
+  /** Clears the replay state without touching the rest of the ViewModel. */
+  resetReplay(): void {
+    this.replayPly.value = 0;
+    this.replayTotal.value = 0;
+    this.replayPerspective.value = 'full';
+    this.replayPlaying.value = false;
+    this.replayCaption.value = '';
   }
 
   pushMove(row: MoveLogRow): void {
