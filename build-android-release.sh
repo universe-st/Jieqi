@@ -2,7 +2,7 @@
 #
 # Builds a **signed** release APK of 揭棋.
 #
-#   ./build-android-release.sh              # full build, signs with the committed keystore
+#   ./build-android-release.sh              # full build, signs with the local keystore
 #   ./build-android-release.sh --skip-web   # reuse the existing dist/
 #   ./build-android-release.sh --debug      # unsigned debug APK, for a quick device check
 #
@@ -10,13 +10,13 @@
 #   1. finds a JDK and the Android SDK (both are easy to have installed and still not on PATH);
 #   2. builds the web bundle with Vite;
 #   3. creates the Cordova project on first run, then refreshes its `www/` from `dist/`;
-#   4. generates the release keystore if it is missing;
+#   4. creates a local release keystore outside the repo if it is missing;
 #   5. runs `cordova build android --release` with the signing parameters;
 #   6. verifies the signature with `apksigner` and copies the APK to `release/`.
 #
-# Credentials come from the environment when set, otherwise from the defaults below. See
-# `scripts/gen-keystore.sh` for why the keystore is committed, and why you should replace it before
-# publishing anything for real.
+# Signing material is never committed. By default the keystore and credentials live in
+# ~/.config/jieqi-signing/ (mode 700); see `scripts/signing-env.sh` and `scripts/gen-keystore.sh`.
+# On a fresh machine the first build generates a new key and a random password there.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,9 +29,11 @@ APP_ID="${JIEQI_APP_ID:-com.jieqi.game}"
 APP_NAME="${JIEQI_APP_NAME:-JieQi}"
 DISPLAY_NAME="${JIEQI_DISPLAY_NAME:-揭棋}"
 CORDOVA_DIR="$ROOT/cordova"
-KEYSTORE="${JIEQI_KEYSTORE:-$CORDOVA_DIR/keystore/jieqi-release.keystore}"
-KEY_ALIAS="${JIEQI_KEY_ALIAS:-jieqi}"
-STOREPASS="${JIEQI_KEYSTORE_PASSWORD:?JIEQI_KEYSTORE_PASSWORD must be set}"
+# shellcheck source=./scripts/signing-env.sh
+source "$ROOT/scripts/signing-env.sh"
+KEYSTORE="$JIEQI_KEYSTORE"
+KEY_ALIAS="$JIEQI_KEY_ALIAS"
+STOREPASS="${JIEQI_KEYSTORE_PASSWORD:-}"
 KEYPASS="${JIEQI_KEY_PASSWORD:-$STOREPASS}"
 VERSION_NAME="${JIEQI_VERSION_NAME:-$(node -p "require('./package.json').version" 2>/dev/null || echo 1.0.0)}"
 # Keep the Android version code next to the version it belongs to. Override with JIEQI_VERSION_CODE
@@ -208,7 +210,17 @@ if [[ "$DEBUG_BUILD" -eq 1 ]]; then
 fi
 
 step "Ensuring the release keystore"
-"$ROOT/scripts/gen-keystore.sh" "$KEYSTORE"
+if [[ ! -f "$KEYSTORE" || -z "$STOREPASS" ]]; then
+  "$ROOT/scripts/gen-keystore.sh" "$KEYSTORE"
+  # First run may have generated ~/.config/jieqi-signing/keystore.env; load it now.
+  # shellcheck source=./scripts/signing-env.sh
+  source "$ROOT/scripts/signing-env.sh"
+  KEYSTORE="$JIEQI_KEYSTORE"
+  KEY_ALIAS="$JIEQI_KEY_ALIAS"
+  STOREPASS="${JIEQI_KEYSTORE_PASSWORD:-}"
+  KEYPASS="${JIEQI_KEY_PASSWORD:-$STOREPASS}"
+fi
+[[ -n "$STOREPASS" ]] || fail "no keystore password configured (set JIEQI_KEYSTORE_PASSWORD or $JIEQI_SIGNING_ENV)"
 
 # Android refuses an APK whose versionCode is *lower* than the installed build
 # (INSTALL_FAILED_VERSION_DOWNGRADE). The default comes from package.json → androidVersionCode, so

@@ -118,8 +118,10 @@ cordova-plugins/jieqi-link   本地 Cordova 插件：TCP/UDP + 蓝牙 RFCOMM（J
 > （`cordova/plugins`、`cordova/platforms` 照例是生成物，不入库），并把 TCP/UDP/蓝牙所需权限合并进 manifest。
 > 只连接系统蓝牙里**已配对**的设备，不做 BLE 扫描；模拟器通常没有蓝牙适配器，联机功能请以真机为准。
 >
-> ⚠️ **密钥库与口令是提交进仓库的**（一条命令出包，适合演示）；正式上架请自行生成密钥库、
-> 移出版本控制，改用环境变量传凭据（`JIEQI_KEYSTORE` 等）。
+> 🔐 **签名密钥和口令不在仓库里**：默认保存在 `~/.config/jieqi-signing/`
+> （`jieqi-release.keystore` + 权限 600 的 `keystore.env`），首次构建会自动生成随机强密码。
+> 也可用 `JIEQI_KEYSTORE` / `JIEQI_KEYSTORE_PASSWORD` / `JIEQI_SIGNING_DIR` 覆盖。请勿提交 keystore
+> 或口令；2026-12-29 已轮换密钥，旧版 APK 与新签名不兼容，升级需卸载重装。
 
 ## 文档
 

@@ -21,6 +21,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Guard against committed signing material
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git ls-files | grep -Ei '\.(keystore|jks|p12|pfx)$|(^|/)keystore\.env$|^cordova/keystore/'; then
+            echo "::error::Signing material must stay outside the repository"
+            exit 1
+          fi
+          if git grep -nE 'JIEQI_KEYSTORE_PASSWORD:-[A-Za-z0-9]' -- ':!README.md' ':!PLAN.md'; then
+            echo "::error::Hardcoded keystore password default detected"
+            exit 1
+          fi
+
       # The pnpm version is pinned by package.json → "packageManager": "pnpm@10.34.5".
       # Do not also pass `version:` here: pnpm/action-setup rejects two conflicting versions.
       - name: Set up pnpm

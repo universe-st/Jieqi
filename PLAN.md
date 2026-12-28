@@ -217,13 +217,13 @@ chooseMove(info) :
 
 1. `pnpm install`（必要时）→ `pnpm build` 产出 `dist/`；
 2. `cordova/` 工程（`com.jieqi.game`）的 `www/` 用 `dist/` 覆盖；
-3. 若 `cordova/keystore/jieqi-release.keystore` 不存在则用 `keytool` 生成（RSA 2048 / 10000 天）；
+3. 若 `~/.config/jieqi-signing/jieqi-release.keystore` 不存在则用 `keytool` 生成（RSA 4096 / 10000 天），首次自动生成随机强密码并写入同目录 `keystore.env`（600）；
 4. `cordova build android --release -- --keystore … --alias … --storePassword … --password …`；
 5. 校验产物：`apksigner verify --print-certs`，并把 APK 复制到 `release/jieqi-<版本>.apk`。
 
-凭据集中在脚本顶部的变量里，可用环境变量覆盖（`JIEQI_KEYSTORE_PASSWORD` 等）。
-**keystore 与口令一并提交到仓库**是为了让脚本开箱即用；文件头会用注释写明这是**演示用证书**，
-正式发布请换成自己的密钥库。
+凭据不在仓库内：默认读取 `~/.config/jieqi-signing/keystore.env`（600），可用环境变量
+`JIEQI_KEYSTORE`、`JIEQI_KEY_ALIAS`、`JIEQI_KEYSTORE_PASSWORD` 等覆盖；`scripts/gen-keystore.sh`
+拒绝把 keystore 写进仓库。旧提交中泄露的演示密钥已于 2026-12-29 作废并轮换。
 
 JDK：脚本自动探测 `JAVA_HOME` → Homebrew `openjdk@21` → Android Studio 内置 JBR。
 

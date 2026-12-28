@@ -16,6 +16,14 @@ cordova/www/
 # runtime audio cache
 .audio-cache/
 
+# signing material — never commit keystores or their credentials
+cordova/keystore/
+*.keystore
+*.jks
+*.p12
+*.pfx
+keystore.env
+
 # local agent memory database
 .dsh-meow/
 
