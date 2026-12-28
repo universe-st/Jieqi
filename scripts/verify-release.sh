@@ -304,8 +304,10 @@ else
 fi
 if [[ -n "$EXPECT_CERT_SHA256" ]]; then
   CERT_MATCH=0
+  EXPECT_CERT_LC="$(printf '%s' "$EXPECT_CERT_SHA256" | tr '[:upper:]' '[:lower:]')"
   while IFS= read -r digest; do
-    [[ "${digest,,}" == "${EXPECT_CERT_SHA256,,}" ]] && CERT_MATCH=1
+    digest_lc="$(printf '%s' "$digest" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$digest_lc" == "$EXPECT_CERT_LC" ]]; then CERT_MATCH=1; fi
   done < <(printf '%s\n' "$SIG_OUT" | sed -n 's/.*certificate SHA-256 digest: *//p')
   if [[ "$CERT_MATCH" -eq 1 ]]; then ok "signer certificate SHA-256 matches EXPECT_CERT_SHA256"; else bad "no signer certificate SHA-256 matches EXPECT_CERT_SHA256 ($EXPECT_CERT_SHA256)"; fi
 fi

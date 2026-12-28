@@ -1432,3 +1432,39 @@ AVD `pmvvm_api36`（android-36 google_apis arm64-v8a，端口 emulator-5554）�
 - **联机信任边界**：房主是唯一权威，局中可作恶（给错公开结果）；终局 commit-reveal 仅防「终局改谱 / 换种子」，
   不防房主从一开始就按错误规则行棋；迷雾模式沿用单机信任边界，不作为防作弊对局环境。
 - **范围外**：局中重连、观战、聊天、和棋、悔棋、提示；BLE；跨网段 / 互联网；自动更新。
+
+## 18. 1.10.1 — Android 签名密钥轮换（2026-12-29）
+
+### 18.1 背景
+
+GitGuardian 告警指出公开仓库历史中存在 Android keystore 与默认口令。旧密钥（证书 SHA-256
+`b0ec2bcd…89c9`）已作废；新生成 RSA 4096 密钥并改用 256-bit 随机口令，keystore 与口令保存在仓库外
+`~/.config/jieqi-signing/`（600 权限）。仓库全部 36 个提交已重写并 force-push，全新克隆验证历史无
+keystore/口令残留；GitHub 旧 SHA 缓存视图仍需联系 GitHub Support 清除。本版本功能与 1.10.0 相同，
+仅提升版本号并用新密钥重新签名；新旧证书不兼容，旧版用户需卸载重装（本地战绩随卸载清除）。
+
+### 18.2 签名 APK（1.10.1 / versionCode 31）
+
+```bash
+./build-android-release.sh
+EXPECT_CERT_SHA256=76293735d6c5f81ff2a77eb40c8ca97d7f386dd597442d5c5ad3eb4adb064fa9 \
+  ./scripts/verify-release.sh release/jieqi-1.10.1-release.apk --expect-version 1.10.1 --expect-code 31
+```
+
+| 项目 | 结果 |
+| --- | --- |
+| 文件 | `release/jieqi-1.10.1-release.apk` — 18,068,783 B（17.23 MB） |
+| SHA-256 | `e06169ba53373777c481b09ee250d3da47e54a15fa7efa7f22553cd28f9872d5` |
+| badging | versionName **1.10.1** / versionCode **31** / package `com.jieqi.game` / minSdk 24 / targetSdk 35 |
+| 签名 | V2 有效，1 个签名者；证书 SHA-256 `76293735d6c5f81ff2a77eb40c8ca97d7f386dd597442d5c5ad3eb4adb064fa9`（新密钥，与旧证书 `b0ec2bcd…89c9` 不同） |
+| 权限 | `INTERNET`、`ACCESS_NETWORK_STATE`、`BLUETOOTH`（maxSdk 30）、`BLUETOOTH_CONNECT`、`BLUETOOTH_ADVERTISE` 均在；**无** `BLUETOOTH_SCAN` |
+| 原生插件 | `com/jieqi/link/JieqiLinkPlugin` 已编译进 APK |
+| 包内 web | `assets/www` 25 项；`index.html` 3,530 B；`assets/www/assets/index-B2CyyQmP.js` 1,858,687 B；版本串 `1.10.1` 与「揭棋 / 标准 / 混斗 / 迷雾 / 联机对战 / 局域网对战 / 蓝牙对战」全部命中 |
+| 结论 | `verify-release.sh` **PASS** |
+
+### 18.3 检查与修复
+
+- `pnpm run typecheck` 通过；`pnpm test` 18 文件 / 224 条全绿。
+- 校验时发现 `scripts/verify-release.sh` 的 `EXPECT_CERT_SHA256` 比对使用 Bash 4 的 `${digest,,}`，
+  macOS 自带 Bash 3.2 报 `bad substitution`；改为 `tr '[:upper:]' '[:lower:]'` 后复跑通过。
+- 本轮未改业务代码，仅版本元数据/文档/校验脚本/签名；未重跑 UI 冒烟，沿用 1.10.0 验收记录。
