@@ -94,6 +94,8 @@ public class JieqiLinkPlugin extends CordovaPlugin {
     private final ConcurrentHashMap<String, LineConnection> connections = new ConcurrentHashMap<String, LineConnection>();
     private final AtomicInteger peerSeq = new AtomicInteger(0);
     private ExecutorService workers;
+    /** Id of the most recent outgoing (client) connection; each one gets a unique id. */
+    private volatile String activeClientId;
 
     private volatile ServerSocket lanServer;
     private volatile DatagramSocket discoveryResponder;
@@ -123,6 +125,7 @@ public class JieqiLinkPlugin extends CordovaPlugin {
         @Override
         public void onClosed(LineConnection connection, String error) {
             connections.remove(connection.id, connection);
+            if (connection.id.equals(activeClientId)) activeClientId = null;
             JSONObject extra = new JSONObject();
             if (error != null) {
                 try {
@@ -276,13 +279,23 @@ public class JieqiLinkPlugin extends CordovaPlugin {
         connection.start();
     }
 
-    private void registerClientConnection(InputStream in, OutputStream out, Closeable closeable)
-            throws IOException {
-        LineConnection previous = connections.remove("client");
-        if (previous != null) previous.close();
-        LineConnection connection = new LineConnection("client", in, out, closeable, sink);
-        connections.put("client", connection);
+    /**
+     * Registers an outgoing connection under a unique id and returns it. Unique ids matter: the web
+     * layer addresses connections by id, and a reused id let a delayed "closed" event from an old
+     * attempt kill the next connection the moment it was created.
+     */
+    private synchronized String registerClientConnection(InputStream in, OutputStream out,
+            Closeable closeable) throws IOException {
+        if (activeClientId != null) {
+            LineConnection previous = connections.remove(activeClientId);
+            if (previous != null) previous.close();
+        }
+        String id = "client-" + peerSeq.incrementAndGet();
+        LineConnection connection = new LineConnection(id, in, out, closeable, sink);
+        connections.put(id, connection);
+        activeClientId = id;
         connection.start();
+        return id;
     }
 
     private void sendLine(JSONObject options, CallbackContext callbackContext) {
@@ -389,8 +402,8 @@ public class JieqiLinkPlugin extends CordovaPlugin {
                 try {
                     socket.connect(new InetSocketAddress(host, port), timeoutMs);
                     socket.setTcpNoDelay(true);
-                    registerClientConnection(socket.getInputStream(), socket.getOutputStream(), socket);
-                    callbackContext.success();
+                    String id = registerClientConnection(socket.getInputStream(), socket.getOutputStream(), socket);
+                    callbackContext.success(resultOf("id", id));
                 } catch (Exception e) {
                     try {
                         socket.close();
@@ -877,8 +890,8 @@ public class JieqiLinkPlugin extends CordovaPlugin {
                                 ? device.createRfcommSocketToServiceRecord(SERVICE_UUID)
                                 : device.createInsecureRfcommSocketToServiceRecord(SERVICE_UUID);
                         connectWithTimeout(socket, BT_CONNECT_TIMEOUT_MS);
-                        registerClientConnection(socket.getInputStream(), socket.getOutputStream(), socket);
-                        callbackContext.success();
+                        String id = registerClientConnection(socket.getInputStream(), socket.getOutputStream(), socket);
+                        callbackContext.success(resultOf("id", id));
                         return;
                     } catch (Exception e) {
                         lastError = String.valueOf(e.getMessage());
@@ -895,8 +908,8 @@ public class JieqiLinkPlugin extends CordovaPlugin {
                     Method create = device.getClass().getMethod("createRfcommSocket", int.class);
                     socket = (BluetoothSocket) create.invoke(device, 1);
                     connectWithTimeout(socket, BT_CONNECT_TIMEOUT_MS);
-                    registerClientConnection(socket.getInputStream(), socket.getOutputStream(), socket);
-                    callbackContext.success();
+                    String id = registerClientConnection(socket.getInputStream(), socket.getOutputStream(), socket);
+                    callbackContext.success(resultOf("id", id));
                 } catch (Exception e) {
                     lastError = String.valueOf(e.getMessage());
                     try {

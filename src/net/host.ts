@@ -26,6 +26,8 @@ import {
 import { maskedDealFromBoard, redactEventFor } from './redact';
 import {
   colorLabel,
+  DEFAULT_HANDSHAKE_ATTEMPTS,
+  DEFAULT_HANDSHAKE_RETRY_MS,
   DEFAULT_PING_MS,
   DEFAULT_TIMEOUT_MS,
   NetError,
@@ -44,6 +46,10 @@ export interface HostSessionOptions {
   appVersion: string;
   idlePlies?: number;
   heartbeat?: HeartbeatOptions;
+  /** Handshake retransmit interval in ms; 0 disables handshake retransmits/timeouts (tests). */
+  handshakeRetryMs?: number;
+  /** Extra welcome retransmits before dropping a guest that never answered with `hello`. */
+  handshakeAttempts?: number;
   /** Injectable for deterministic tests. */
   random?: () => number;
   nonce?: () => string;
@@ -62,6 +68,8 @@ export class HostSession implements OnlineSession {
   private readonly idlePlies: number;
   private readonly pingMs: number;
   private readonly timeoutMs: number;
+  private readonly handshakeRetryMs: number;
+  private readonly handshakeAttempts: number;
   private readonly now: () => number;
   private readonly makeNonce: () => string;
 
@@ -77,6 +85,10 @@ export class HostSession implements OnlineSession {
   private commit = '';
   private guestNonce = '';
   private guestAppVersion = '';
+  /** The `start` last sent for the current match — resent verbatim if the guest repeats `hello`. */
+  private lastStart: NetMessage | null = null;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private handshakeTries = 0;
   private _game: JieqiGame | null = null;
   private _initial: Board | null = null;
   /** Every redacted event sent to the guest, in order — what a resync replays. */
@@ -100,6 +112,8 @@ export class HostSession implements OnlineSession {
     this.idlePlies = options.idlePlies ?? 80;
     this.pingMs = options.heartbeat?.pingMs ?? DEFAULT_PING_MS;
     this.timeoutMs = options.heartbeat?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.handshakeRetryMs = options.handshakeRetryMs ?? DEFAULT_HANDSHAKE_RETRY_MS;
+    this.handshakeAttempts = options.handshakeAttempts ?? DEFAULT_HANDSHAKE_ATTEMPTS;
     this.now = options.now ?? (() => Date.now());
     this.makeNonce = options.nonce ?? (() => randomNonceHex());
     const random = options.random ?? Math.random;
@@ -163,13 +177,35 @@ export class HostSession implements OnlineSession {
 
   // ---- Lobby admission -------------------------------------------------------------------------
 
-  /** Admit the guest that just sent `join`: commit to a fresh nonce and send `welcome`. */
-  acceptJoin(): void {
-    if (this._phase !== 'admitting' || !this.peer) return;
+  /**
+   * Admit the guest that just sent `join`: commit to a fresh nonce and send `welcome`.
+   * Returns false when there is nothing to admit (the request already vanished) or the welcome
+   * could not be written — the caller must not pretend the handshake is underway in that case.
+   */
+  acceptJoin(): boolean {
+    if (this._phase !== 'admitting' || !this.peer) return false;
     this.hostNonce = this.makeNonce();
     this.commit = dealCommit(this.hostNonce);
     this._phase = 'handshaking';
-    this.send({
+    this.handshakeTries = 0;
+    if (!this.sendWelcome()) {
+      // The link refused the write: the peer is gone. Drop it and wait for a fresh join instead of
+      // sitting on "正在握手" forever waiting for a hello that can never arrive.
+      this.killPeer('send-failed');
+      this.listener?.onError?.(new NetError('closed', '无法向对方发送握手消息，请让对方重新加入'));
+      return false;
+    }
+    this.armHandshakeTimer();
+    return true;
+  }
+
+  /** True between sending `welcome` and receiving the guest's `hello`. */
+  get awaitingHello(): boolean {
+    return this._phase === 'handshaking';
+  }
+
+  private sendWelcome(): boolean {
+    return this.send({
       v: 1,
       t: 'welcome',
       appVersion: this.appVersion,
@@ -177,6 +213,42 @@ export class HostSession implements OnlineSession {
       hostColor: this._hostColor,
       commit: this.commit,
     });
+  }
+
+  private armHandshakeTimer(): void {
+    this.clearHandshakeTimer();
+    if (this.handshakeRetryMs <= 0) return;
+    this.handshakeTimer = setTimeout(() => this.onHandshakeTick(), this.handshakeRetryMs);
+  }
+
+  private clearHandshakeTimer(): void {
+    if (!this.handshakeTimer) return;
+    clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = null;
+  }
+
+  /**
+   * The guest has not answered `welcome` yet. Retransmit the exact same welcome (same commit, same
+   * host nonce) so a lost welcome — or a lost hello — cannot wedge the handshake; after the last
+   * attempt drop the peer so the room goes back to listening with a visible error.
+   */
+  private onHandshakeTick(): void {
+    this.handshakeTimer = null;
+    if (this._phase !== 'handshaking' || !this.peer) return;
+    this.handshakeTries += 1;
+    if (this.handshakeTries > this.handshakeAttempts) {
+      this.killPeer('handshake-timeout');
+      this.listener?.onError?.(
+        new NetError('timeout', '对方长时间没有回应，请让对方重新加入。'),
+      );
+      return;
+    }
+    if (!this.sendWelcome()) {
+      this.killPeer('send-failed');
+      this.listener?.onError?.(new NetError('closed', '连接已断开，请让对方重新加入'));
+      return;
+    }
+    this.armHandshakeTimer();
   }
 
   /** Reject the pending join request and keep listening for someone else. */
@@ -343,11 +415,17 @@ export class HostSession implements OnlineSession {
       case 'handshaking':
         if (msg.t !== 'hello') return this.protocolViolation(new ProtocolError('expected hello'));
         if (!isNonceHex(msg.guestNonce)) return this.protocolViolation(new ProtocolError('bad guest nonce'));
+        this.clearHandshakeTimer();
         this.guestNonce = msg.guestNonce;
         this.beginMatch();
         return;
       case 'playing':
         switch (msg.t) {
+          case 'hello':
+            // The guest repeats hello while it has not seen `start` (our start was lost): resend the
+            // exact same start. Duplicate handshake frames must never end a live match.
+            if (msg.guestNonce === this.guestNonce && this.lastStart) this.send(this.lastStart);
+            return;
           case 'intent':
             this.handleIntent(msg);
             return;
@@ -362,6 +440,9 @@ export class HostSession implements OnlineSession {
         }
       case 'over':
         switch (msg.t) {
+          case 'hello':
+            if (msg.guestNonce === this.guestNonce && this.lastStart) this.send(this.lastStart);
+            return;
           case 'syncRequest':
             this.sendState();
             return;
@@ -458,6 +539,7 @@ export class HostSession implements OnlineSession {
 
   private peerGone(reason: string): void {
     if (this._phase === 'closed') return;
+    this.clearHandshakeTimer();
     this.settleRematch(false);
     this.rematchIncoming = false;
     if (this._phase === 'playing' && this._game && !this._game.result) {
@@ -481,19 +563,31 @@ export class HostSession implements OnlineSession {
 
   private beginRematchHandshake(): void {
     if (!this.peer) return;
+    this.clearHandshakeTimer();
     this.rematchIncoming = false;
     this._hostColor = other(this._hostColor);
     this.hostNonce = this.makeNonce();
     this.commit = dealCommit(this.hostNonce);
     this._phase = 'handshaking';
-    this.send({
+    this.handshakeTries = 0;
+    if (!this.sendWelcome()) {
+      this.killPeer('send-failed');
+      this.listener?.onError?.(new NetError('closed', '连接已断开，请重新加入'));
+      return;
+    }
+    this.armHandshakeTimer();
+  }
+
+  private makeStartMessage(yourColor: Color, initial: ReturnType<typeof maskedDealFromBoard>): NetMessage {
+    return {
       v: 1,
-      t: 'welcome',
-      appVersion: this.appVersion,
-      mode: this.mode,
+      t: 'start',
+      yourColor,
       hostColor: this._hostColor,
-      commit: this.commit,
-    });
+      mode: this.mode,
+      initial,
+      idlePlies: this.idlePlies,
+    };
   }
 
   private beginMatch(): void {
@@ -512,15 +606,11 @@ export class HostSession implements OnlineSession {
     this.sentEvents = [];
     this._verification = 'host';
     this._phase = 'playing';
-    this.send({
-      v: 1,
-      t: 'start',
-      yourColor: other(this._hostColor),
-      hostColor: this._hostColor,
-      mode: this.mode,
-      initial: maskedDealFromBoard(game.board, this.mode),
-      idlePlies: this.idlePlies,
-    });
+    this.lastStart = this.makeStartMessage(
+      other(this._hostColor),
+      maskedDealFromBoard(game.board, this.mode),
+    );
+    this.send(this.lastStart);
     if (first) this.listener?.onReady?.();
     else this.listener?.onRematchStarted?.();
   }
@@ -637,6 +727,7 @@ export class HostSession implements OnlineSession {
   private finishClosed(peer: LinkTransport | null): void {
     if (this._phase === 'closed') return;
     this._phase = 'closed';
+    this.clearHandshakeTimer();
     this.settleRematch(false);
     this.rematchIncoming = false;
     this.detachPeer();

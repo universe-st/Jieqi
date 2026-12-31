@@ -105,6 +105,8 @@ export class OnlineLobbyScene extends Phaser.Scene {
   private api: LinkApi | null = null;
   private session: OnlineSession | null = null;
   private scanToken = 0;
+  /** Generation of the latest create/join attempt; stale async results are discarded. */
+  private flowToken = 0;
   private scanTimer: Phaser.Time.TimerEvent | null = null;
   private countdownTimer: Phaser.Time.TimerEvent | null = null;
 
@@ -135,6 +137,7 @@ export class OnlineLobbyScene extends Phaser.Scene {
     this.lanApi = null;
     this.btApi = null;
     this.scanToken += 1;
+    this.flowToken += 1;
     this.step.value = 'choose';
     this.link.value = null;
     this.mode.value = loadMode();
@@ -354,6 +357,9 @@ export class OnlineLobbyScene extends Phaser.Scene {
   private backToChoose(): void {
     this.stopScanLoop();
     this.scanToken += 1;
+    this.flowToken += 1;
+    this.leaveSession();
+    this.joinRequest.value = null;
     this.scanning.value = false;
     this.error.value = '';
     this.status.value = '';
@@ -394,13 +400,15 @@ export class OnlineLobbyScene extends Phaser.Scene {
     const api = this.api;
     if (!api || this.busy.value || this.session) return;
     if (this.link.value === 'bluetooth' && this.btBlocked()) return;
+    const token = ++this.flowToken;
     this.busy.value = true;
     this.error.value = '';
     this.status.value = '正在创建房间…';
     try {
       const endpoint = await api.startHost(this.mode.value);
-      if (!this.alive) {
+      if (!this.alive || token !== this.flowToken || this.step.value !== 'hostConfig') {
         endpoint.close();
+        if (this.alive && token === this.flowToken) this.busy.value = false;
         return;
       }
       this.hostEndpoints.value = [...endpoint.endpoints];
@@ -416,14 +424,14 @@ export class OnlineLobbyScene extends Phaser.Scene {
       this.status.value = '';
       this.joinRequest.value = null;
     } catch (error) {
-      if (this.alive) {
+      if (this.alive && token === this.flowToken) {
         this.error.value = describeLinkError(error);
         this.status.value = '';
         // Bluetooth may have been switched off / revoked while the room was being created.
         if (this.link.value === 'bluetooth') void this.refreshBtStatus();
       }
     } finally {
-      if (this.alive) this.busy.value = false;
+      if (this.alive && token === this.flowToken) this.busy.value = false;
     }
   }
 
@@ -431,6 +439,7 @@ export class OnlineLobbyScene extends Phaser.Scene {
     return {
       onJoinRequest: (info) => {
         if (!this.alive || this.handedOff) return;
+        this.error.value = '';
         this.joinRequest.value = { appVersion: info.appVersion };
         this.status.value = '有玩家请求加入';
       },
@@ -451,10 +460,16 @@ export class OnlineLobbyScene extends Phaser.Scene {
   }
 
   private acceptJoin(): void {
-    if (!(this.session instanceof HostSession)) return;
+    if (!(this.session instanceof HostSession) || !this.joinRequest.value) return;
+    const accepted = this.session.acceptJoin();
     this.joinRequest.value = null;
+    if (!accepted) {
+      this.status.value = '';
+      this.error.value = '对方已离开，请等待对方重新加入。';
+      return;
+    }
+    this.error.value = '';
     this.status.value = '正在与对方握手…';
-    this.session.acceptJoin();
   }
 
   private declineJoin(): void {
@@ -506,18 +521,20 @@ export class OnlineLobbyScene extends Phaser.Scene {
       this.error.value = '当前版本不支持局域网联机。';
       return;
     }
+    const token = ++this.flowToken;
     this.busy.value = true;
     this.error.value = '';
     this.status.value = '正在连接房间…';
     try {
       const transport = await api.joinLan(host, port);
-      if (!this.alive) {
+      if (!this.alive || token !== this.flowToken || this.step.value !== 'joinLan' || this.session) {
         transport.close();
+        if (this.alive && token === this.flowToken) this.busy.value = false;
         return;
       }
       this.beginGuest(transport);
     } catch (error) {
-      if (this.alive) {
+      if (this.alive && token === this.flowToken) {
         this.error.value = describeLinkError(error);
         this.status.value = '';
         this.busy.value = false;
@@ -543,18 +560,20 @@ export class OnlineLobbyScene extends Phaser.Scene {
       return;
     }
     if (this.btBlocked()) return;
+    const token = ++this.flowToken;
     this.busy.value = true;
     this.error.value = '';
     this.status.value = '正在通过蓝牙连接…';
     try {
       const transport = await api.joinBluetooth(address);
-      if (!this.alive) {
+      if (!this.alive || token !== this.flowToken || this.step.value !== 'joinBt' || this.session) {
         transport.close();
+        if (this.alive && token === this.flowToken) this.busy.value = false;
         return;
       }
       this.beginGuest(transport);
     } catch (error) {
-      if (this.alive) {
+      if (this.alive && token === this.flowToken) {
         this.error.value = describeLinkError(error);
         this.status.value = '';
         this.busy.value = false;
@@ -636,6 +655,7 @@ export class OnlineLobbyScene extends Phaser.Scene {
   private leaveToStart(): void {
     if (this.leaving) return;
     this.leaving = true;
+    this.flowToken += 1;
     this.stopTimers();
     this.leaveSession();
     this.api?.stop();
@@ -651,9 +671,13 @@ export class OnlineLobbyScene extends Phaser.Scene {
     this.detachBridge?.();
     this.detachBridge = installNativeBridge({
       onBack: () => this.handleBack(),
-      onPause: () => this.audio.pause(),
+      onPause: () => {
+        this.audio.pause();
+        this.session?.setForeground(false);
+      },
       onResume: () => {
         this.audio.resume();
+        this.session?.setForeground(true);
         if (this.link.value === 'bluetooth' && this.step.value === 'joinBt') {
           void this.refreshBtStatus();
         }
@@ -667,7 +691,6 @@ export class OnlineLobbyScene extends Phaser.Scene {
       return true;
     }
     if (this.leaving) return true;
-    if (this.busy.value) return true;
     if (this.step.value === 'hostWait') {
       this.cancelHost();
       return true;
@@ -676,6 +699,7 @@ export class OnlineLobbyScene extends Phaser.Scene {
       this.backToChoose();
       return true;
     }
+    if (this.busy.value) return true;
     if (this.link.value !== null) {
       this.link.value = null;
       this.error.value = '';

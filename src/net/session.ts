@@ -115,6 +115,10 @@ export interface HeartbeatOptions {
 
 export const DEFAULT_PING_MS = 4000;
 export const DEFAULT_TIMEOUT_MS = 12000;
+/** How long a handshake step waits before retransmitting (welcome / hello). */
+export const DEFAULT_HANDSHAKE_RETRY_MS = 1500;
+/** Extra retransmits before a silent handshake is declared failed and the link is dropped. */
+export const DEFAULT_HANDSHAKE_ATTEMPTS = 5;
 
 export interface RefusedDetail {
   readonly reason: RefuseReason;

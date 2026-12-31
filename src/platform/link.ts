@@ -56,7 +56,7 @@ interface NativePlugin {
   watch(onEvent: (event: NativeEvent) => void): void;
   startLanHost(options: { mode: string }): Promise<{ port: number; endpoints: string[] }>;
   discoverLan(options: { timeoutMs: number }): Promise<{ rooms: Array<{ host: string; payload: unknown }> }>;
-  joinLan(options: { host: string; port: number }): Promise<void>;
+  joinLan(options: { host: string; port: number }): Promise<{ id?: string } | void>;
   stop(): Promise<void>;
   send(options: { id: string; data: string }): Promise<void>;
   dropPeer(options: { id: string }): Promise<void>;
@@ -66,7 +66,16 @@ interface NativePlugin {
   btRequestDiscoverable(options: { seconds: number }): Promise<{ seconds: number }>;
   btOpenSettings(): Promise<void>;
   startBtHost(): Promise<void>;
-  joinBt(options: { address: string }): Promise<void>;
+  joinBt(options: { address: string }): Promise<{ id?: string } | void>;
+}
+
+/** The connection id the native side assigned to a freshly opened client link, if it reported one. */
+function clientLinkId(result: unknown): string {
+  if (result && typeof result === 'object') {
+    const id = (result as { id?: unknown }).id;
+    if (typeof id === 'string' && id.length > 0) return id;
+  }
+  return 'client';
 }
 
 function getNative(): NativePlugin | null {
@@ -162,8 +171,11 @@ class NativeTransport implements LinkTransport {
   send(line: string): void {
     if (this.closed) throw new LinkError('E_CLOSED', '连接已关闭');
     if (line.includes('\n')) throw new LinkError('E_BAD_INPUT', '一行只能发送一条消息');
-    void this.channel.send(this.id, line).catch(() => {
-      // The native closed event follows; the session reacts there instead of throwing into the UI.
+    void this.channel.send(this.id, line).catch((error: unknown) => {
+      if (this.closed) return;
+      // The native side refused the write (the socket is already gone). Tell the session now so it
+      // fails cleanly with a visible message instead of waiting for a reply that can never arrive.
+      this.emitClose(error instanceof Error ? error.message : 'send-failed');
     });
   }
 
@@ -191,6 +203,10 @@ class NativeTransport implements LinkTransport {
     if (this.closed) return;
     this.closed = true;
     for (const cb of [...this.closeCbs]) cb(error);
+  }
+
+  isClosed(): boolean {
+    return this.closed;
   }
 }
 
@@ -222,6 +238,9 @@ class NativeChannel {
         const transport = new NativeTransport(id, 'hostPeer', host.kind, this);
         this.transports.set(id, transport);
         host.emitPeer(transport);
+        // Lines that arrived before the peer event was dispatched must not be lost: replay them now
+        // that the host session has attached its listeners.
+        this.replayBuffered(transport);
         return;
       }
       case 'message': {
@@ -249,21 +268,28 @@ class NativeChannel {
     }
   }
 
-  claimClient(kind: LinkKind): NativeTransport {
-    const transport = new NativeTransport('client', 'client', kind, this);
-    this.transports.set('client', transport);
-    const buffered = this.buffers.get('client') ?? [];
-    this.buffers.delete('client');
-    const closed = this.closedEarly.has('client');
-    const closeError = this.closedEarly.get('client');
-    this.closedEarly.delete('client');
+  claimClient(kind: LinkKind, id = 'client'): NativeTransport {
+    const transport = new NativeTransport(id, 'client', kind, this);
+    this.transports.set(id, transport);
+    this.replayBuffered(transport);
+    return transport;
+  }
+
+  /** Delivers anything the native side reported for `id` before the transport object existed. */
+  private replayBuffered(transport: NativeTransport): void {
+    const id = transport.id;
+    const buffered = this.buffers.get(id) ?? [];
+    this.buffers.delete(id);
+    const closed = this.closedEarly.has(id);
+    const closeError = this.closedEarly.get(id);
+    this.closedEarly.delete(id);
     if (buffered.length > 0 || closed) {
       setTimeout(() => {
+        if (transport.isClosed()) return;
         for (const line of buffered) transport.emitLine(line);
         if (closed) transport.emitClose(closeError);
       }, 0);
     }
-    return transport;
   }
 
   send(id: string, line: string): Promise<void> {
@@ -278,6 +304,8 @@ class NativeChannel {
   stopAll(): void {
     this.host = null;
     this.transports.clear();
+    this.buffers.clear();
+    this.closedEarly.clear();
     void this.native.stop().catch(() => {});
   }
 
@@ -285,7 +313,7 @@ class NativeChannel {
     if (transport.role === 'hostPeer') {
       this.dropPeer(transport.id);
     } else {
-      this.transports.delete('client');
+      this.transports.delete(transport.id);
       void this.native.stop().catch(() => {});
     }
   }
@@ -350,12 +378,13 @@ class NativeLanApi implements LinkApi {
   }
 
   async joinLan(host: string, port: number): Promise<LinkTransport> {
+    let result: unknown;
     try {
-      await this.native.joinLan({ host, port });
+      result = await this.native.joinLan({ host, port });
     } catch (error) {
       throw normalizeNativeError(error);
     }
-    return this.channel.claimClient('lan');
+    return this.channel.claimClient('lan', clientLinkId(result));
   }
 
   stop(): void {
@@ -426,12 +455,13 @@ class NativeBluetoothApi implements LinkApi {
   }
 
   async joinBluetooth(address: string): Promise<LinkTransport> {
+    let result: unknown;
     try {
-      await this.native.joinBt({ address });
+      result = await this.native.joinBt({ address });
     } catch (error) {
       throw normalizeNativeError(error);
     }
-    return this.channel.claimClient('bluetooth');
+    return this.channel.claimClient('bluetooth', clientLinkId(result));
   }
 
   stop(): void {

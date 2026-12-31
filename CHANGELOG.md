@@ -4,6 +4,30 @@
 1.10.1 起改用新签名证书（SHA-256 `76293735…4fa9`），新旧 APK 签名不兼容。
 详细验收读数见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。
 
+## [1.11.2] — 2026-12-31（真机反馈：局域网联机「接受」无反应修复）
+
+- **根因一：复用客户端连接 id，迟到的 closed 事件毒害下一次加入**。原生插件给每条客机连接
+  都用固定 id `client`，上一局/上一次失败留下的 `closed` 事件会进 JS 的 `closedEarly`；下一次
+  加入时 `claimClient` 立刻把新连接判成已断开——但原生侧的 TCP 连接与 `join` 已发出，房主张
+  上看到加入请求，点「接受」后 welcome 发到一个已被 JS 丢弃的会话，于是卡在「正在与对方握手…」。
+  现在每次加入分配唯一 id `client-N` 并由 `joinLan` / `joinBt` 回调返回，JS 按该 id 绑定
+  transport，迟到的旧事件不再误伤新连接。
+- **根因二：握手没有重传与超时**。房主发送 welcome 后不再管，客机回 hello 后也不再管，任一侧
+  在桥接层丢帧或会话状态错位就会一直「正在与对方握手…」；心跳只保活连接不推进握手。现在：
+  welcome / hello 每 1.5 秒重传（同一 commit / 同一 nonce），最多 5 次（约 9 秒）；房主收到
+  重发 hello 时重发同一份 start，客机对重复 welcome/start 幂等处理；仍无应答则明确报「对方长
+  时间没有回应」（房主回等待页、客机回大厅错误提示），不再无限挂起。
+- **原生桥修复**：`NativeTransport.send` 不再吞掉原生发送失败——写入被拒时立即以关闭事件通知会
+  话；`NativeChannel` 在 `peer` 事件到达时回放先到的 message 行（房主不再可能丢 `join`）；
+  `stopAll` 清空缓冲；`HostSession.acceptJoin()` 返回是否真正进入握手，无法加入时大厅给出提示
+  而不是假装握手；大厅等待客机时按返回会正确回收会话、作废在途连接；大厅接入前后台
+  `setForeground`。
+- **测试**：新增 `test/net-handshake.test.ts`（7 条：welcome/hello/start 丢帧重传、双侧握手超
+  时、重复 hello 幂等、acceptJoin 返回值）与 `test/platform-link.test.ts`（3 条：peer 先到
+  message 回放、唯一 client id 防旧 closed、原生发送失败转关闭）；`pnpm test` 共 **22 文件 /
+  244 条**全绿；`pnpm test:ui:online` 26 项通过。
+- **版本**：1.11.2 / versionCode 35；与 1.11.x 同签名证书（`76293735…4fa9`），可直接覆盖安装。
+
 ## [1.11.1] — 2026-12-31（真机反馈：蓝牙建房监听加固 + 底层错误码透出）
 
 - **蓝牙房主监听加固**（`JieqiLinkPlugin.java`）：群友反馈手机蓝牙创建房间报「蓝牙房间监听失败」。

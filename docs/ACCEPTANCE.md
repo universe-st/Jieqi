@@ -1579,3 +1579,73 @@ EXPECT_CERT_SHA256=76293735d6c5f81ff2a77eb40c8ca97d7f386dd597442d5c5ad3eb4adb064
   符号和文案），仍需群友用 1.11.1 真机复测；若仍失败，大厅提示括号内会显示底层 `IOException: Error: N`
   错误码，便于继续定位。
 - Web 端行为不变（仍为开发模式 BroadcastChannel 联机）；蓝牙相关改动只影响 Android 原生构建。
+
+## 21. 1.11.2 — 真机反馈：局域网联机「接受」无反应修复（2026-12-31）
+
+### 21.1 背景
+
+1.11.1 发布后群聊真机反馈：局域网联机时，客机加入后房主点了「接受」有时没有反应。
+对照大厅 / 会话 / 原生桥代码定位到两处叠加的根因：
+
+1. **客机连接 id 复用**：`JieqiLinkPlugin` 每条客机连接都用固定 id `client`；`link.ts` 的
+   `NativeChannel` 把未知 id 的 `closed` 事件存入 `closedEarly`，下一次 `claimClient('client')`
+   会把它当成新连接的关闭事件立刻抛出。于是「上一局/上一次失败后再次加入」时：原生 TCP 已连上、
+   `join` 也已发给房主（房主已看到加入请求），客机 JS 却立刻把新 transport 判为已断开；房主点
+   「接受」后 welcome 发到一个已无监听者的会话，卡在「正在与对方握手…」。
+2. **握手无重传、无超时**：welcome / hello / start 任一步丢帧（桥接层乱序或生命周期切换）后，
+   双方只靠心跳保活连接，不推进握手，房主永远停在「正在与对方握手…」，客机停在「已连接，等待
+   房主确认…」。
+
+### 21.2 改动
+
+- `cordova-plugins/jieqi-link/src/android/com/jieqi/link/JieqiLinkPlugin.java`：客机连接改为
+  唯一 id `client-N`，`joinLan` / `joinBt` 成功回调返回 `{ id }`；新客机连接注册时关闭上一条
+  未清的客机连接；连接关闭时清理 `activeClientId`。
+- `src/platform/link.ts`：`claimClient(kind, id)` 按原生返回的唯一 id 建 transport；`peer`
+  事件到达时回放先到的 `message` 缓冲（房主不再可能丢 `join`）；`NativeTransport.send` 的
+  原生拒绝改为立即 `emitClose`，不再吞掉发送失败；`stopAll` 清空缓冲表。
+- `src/net/host.ts` / `src/net/guest.ts`：握手重传与超时——welcome / hello 每 1.5 秒用同一
+  commit / nonce 重传，最多 5 次（约 9 秒）后丢弃并报「对方长时间没有回应」/「房主长时间没有
+  回应，请重新加入。」；房主在 `playing` / `over` 收到重复 hello（nonce 相同）时重发同一份
+  `start`；客机对重复 welcome / start 幂等；`HostSession.acceptJoin()` 返回 boolean（没有可
+  接受的请求或 welcome 写失败时为 false），握手期间可查询 `awaitingHello`；重来一局握手同样
+  接入重传/超时。
+- `src/scenes/OnlineLobbyScene.ts`：点「接受」若未真正进入握手则展示错误而不是停在「正在握手」；
+  等待客机时返回会回收会话并作废在途连接（`flowToken`）；大厅接入前后台 `setForeground`；
+  新加入请求清空旧错误。
+- 测试：新增 `test/net-handshake.test.ts`（7 条）与 `test/platform-link.test.ts`（3 条）。
+- 版本 1.11.2 / versionCode 35；`package.json`、`cordova/config.xml`、`test/app-version.test.ts`、
+  `README.md`、`CHANGELOG.md` 同步。
+
+### 21.3 检查
+
+| 检查 | 结果 |
+| --- | --- |
+| `pnpm run typecheck` | 通过，0 错误 |
+| `pnpm test` | **22 文件 / 244 条全部通过** |
+| `pnpm test:ui` | **4/4 视口 PASS**（desktop + 3 mobile，0 错误） |
+| `pnpm test:ui:online` | **PASS**，26 项检查，双页面无控制台错误 |
+| 插件 Java 编译 | `./gradlew :app:compileReleaseJavaWithJavac` 通过（仅过时 API 提示） |
+| `./build-android-release.sh` | 成功，生成并签名 `release/jieqi-1.11.2-release.apk` |
+| `verify-release.sh --expect-version 1.11.2 --expect-code 35` | **PASS** |
+
+### 21.4 签名 APK（1.11.2 / versionCode 35）
+
+| 项目 | 结果 |
+| --- | --- |
+| 文件 | `release/jieqi-1.11.2-release.apk` — 18,279,031 B（17.43 MB） |
+| SHA-256 | `09aeda98e51bcfe15e78dd13433bbaebb0f1fbe170bb776b9002f3d53d6eb00b` |
+| badging | versionName **1.11.2** / versionCode **35** / package `com.jieqi.game` |
+| 签名 | V2 有效，1 个签名者；证书 SHA-256 `76293735d6c5f81ff2a77eb40c8ca97d7f386dd597442d5c5ad3eb4adb064fa9`（与 1.11.x 相同，可直接覆盖安装） |
+| 权限 | `INTERNET`、`ACCESS_NETWORK_STATE`、`BLUETOOTH`（maxSdk 30）、`BLUETOOTH_CONNECT`、`BLUETOOTH_ADVERTISE`；无 `BLUETOOTH_SCAN` |
+| 原生插件 | `com/jieqi/link/JieqiLinkPlugin` 已编译进 APK，dex 内含唯一客机连接 id 前缀 `client-` |
+| 包内 web | `assets/www` 31 项；`index.html` 3,530 B；`assets/www/assets/index-Cf69DD6G.js` 1,868,636 B；版本串 `1.11.2` 与「对方长时间没有回应」文案命中 |
+| 结论 | `verify-release.sh` **PASS** |
+
+### 21.5 边界
+
+- 本机无第二台真机，唯一 id 与重传/超时逻辑由单测（丢帧、乱序、旧 closed 事件）与双页面联机
+  冒烟覆盖，真实 Wi-Fi 两台手机仍待群友用 1.11.2 实测确认。
+- 握手超时后不自动重连：房主回到等待页并提示「对方长时间没有回应，请让对方重新加入。」，客机
+  提示「房主长时间没有回应，请重新加入。」；需重新点一次房间加入。
+- 局中重连、观战等仍属范围外（同 1.10 设计）。

@@ -22,6 +22,8 @@ import {
   type NetMessage,
 } from './protocol';
 import {
+  DEFAULT_HANDSHAKE_ATTEMPTS,
+  DEFAULT_HANDSHAKE_RETRY_MS,
   DEFAULT_PING_MS,
   DEFAULT_TIMEOUT_MS,
   NetError,
@@ -42,6 +44,10 @@ export interface GuestSessionOptions {
   transport: LinkTransport;
   appVersion: string;
   heartbeat?: HeartbeatOptions;
+  /** Handshake retransmit interval in ms; 0 disables handshake retransmits/timeouts (tests). */
+  handshakeRetryMs?: number;
+  /** Extra hello retransmits before giving up on the host's `start`. */
+  handshakeAttempts?: number;
   nonce?: () => string;
   now?: () => number;
 }
@@ -70,6 +76,8 @@ export class GuestSession implements OnlineSession {
   private readonly appVersion: string;
   private readonly pingMs: number;
   private readonly timeoutMs: number;
+  private readonly handshakeRetryMs: number;
+  private readonly handshakeAttempts: number;
   private readonly now: () => number;
   private readonly makeNonce: () => string;
 
@@ -108,6 +116,8 @@ export class GuestSession implements OnlineSession {
   } | null = null;
   private rematchIncoming = false;
   private rematchAccepted = false;
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private handshakeTries = 0;
 
   private readonly timer: ReturnType<typeof setInterval> | null = null;
   private lastSeen = 0;
@@ -120,6 +130,8 @@ export class GuestSession implements OnlineSession {
     this.appVersion = options.appVersion;
     this.pingMs = options.heartbeat?.pingMs ?? DEFAULT_PING_MS;
     this.timeoutMs = options.heartbeat?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.handshakeRetryMs = options.handshakeRetryMs ?? DEFAULT_HANDSHAKE_RETRY_MS;
+    this.handshakeAttempts = options.handshakeAttempts ?? DEFAULT_HANDSHAKE_ATTEMPTS;
     this.now = options.now ?? (() => Date.now());
     this.makeNonce = options.nonce ?? (() => randomNonceHex());
     this.unsubLine = this.transport.onLine((line) => this.handleLine(line));
@@ -352,6 +364,16 @@ export class GuestSession implements OnlineSession {
   }
 
   private handleWelcome(msg: Extract<NetMessage, { t: 'welcome' }>): void {
+    if (this._phase === 'starting') {
+      // The host retransmitted its welcome because our hello did not arrive: answer with the same
+      // hello (same guest nonce) instead of treating the duplicate as a protocol error.
+      if (msg.commit === this.commit) this.sendHello();
+      return;
+    }
+    if (this._phase === 'playing') {
+      // A late duplicate of the welcome for the match already in progress: nothing to do.
+      return;
+    }
     if (this._phase !== 'joining' && this._phase !== 'over') {
       this.listener?.onError?.(new NetError('protocol', 'welcome in an unexpected phase'));
       return;
@@ -367,10 +389,61 @@ export class GuestSession implements OnlineSession {
     this.commit = msg.commit;
     this.guestNonce = this.makeNonce();
     this._phase = 'starting';
-    this.send({ v: 1, t: 'hello', guestNonce: this.guestNonce });
+    this.handshakeTries = 0;
+    this.sendHello();
+  }
+
+  private sendHello(): void {
+    if (!this.send({ v: 1, t: 'hello', guestNonce: this.guestNonce })) {
+      this.failHandshake('无法向房主发送握手消息，请重新加入');
+      return;
+    }
+    this.armHandshakeTimer();
+  }
+
+  private armHandshakeTimer(): void {
+    this.clearHandshakeTimer();
+    if (this.handshakeRetryMs <= 0) return;
+    this.handshakeTimer = setTimeout(() => this.onHandshakeTick(), this.handshakeRetryMs);
+  }
+
+  private clearHandshakeTimer(): void {
+    if (!this.handshakeTimer) return;
+    clearTimeout(this.handshakeTimer);
+    this.handshakeTimer = null;
+  }
+
+  /**
+   * We sent `hello` and have not seen `start`. Retransmit the same hello (the host answers a repeated
+   * hello with the same start); after the last attempt give up with a visible error instead of
+   * waiting forever while heartbeats keep the link alive.
+   */
+  private onHandshakeTick(): void {
+    this.handshakeTimer = null;
+    if (this._phase !== 'starting') return;
+    this.handshakeTries += 1;
+    if (this.handshakeTries > this.handshakeAttempts) {
+      this.failHandshake('房主长时间没有回应，请重新加入。');
+      return;
+    }
+    if (!this.send({ v: 1, t: 'hello', guestNonce: this.guestNonce })) {
+      this.failHandshake('连接已断开，请重试。');
+      return;
+    }
+    this.armHandshakeTimer();
+  }
+
+  private failHandshake(message: string): void {
+    this.peerGone('handshake-timeout');
+    this.listener?.onError?.(new NetError('timeout', message));
   }
 
   private handleStart(msg: Extract<NetMessage, { t: 'start' }>): void {
+    if (this._phase === 'playing' || this._phase === 'over') {
+      // A duplicate `start` from a host that did not see our last hello ack: the match is already
+      // running with this deal, so ignore the copy rather than treating it as a protocol error.
+      return;
+    }
     if (this._phase !== 'starting') {
       this.listener?.onError?.(new NetError('protocol', 'start in an unexpected phase'));
       return;
@@ -379,6 +452,7 @@ export class GuestSession implements OnlineSession {
       this.listener?.onError?.(new NetError('protocol', 'start disagrees with welcome'));
       return;
     }
+    this.clearHandshakeTimer();
     let game: JieqiGame;
     try {
       game = createShadowGame(msg.initial, msg.mode, msg.idlePlies);
@@ -628,6 +702,7 @@ export class GuestSession implements OnlineSession {
   private finishClosed(): void {
     if (this._phase === 'closed') return;
     this._phase = 'closed';
+    this.clearHandshakeTimer();
     this.unsubLine?.();
     this.unsubLine = null;
     this.unsubClose?.();
@@ -654,4 +729,3 @@ export class GuestSession implements OnlineSession {
     }
   }
 }
-
