@@ -14,6 +14,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.util.Log;
 
 import org.apache.cordova.CallbackContext;
 import org.apache.cordova.CordovaInterface;
@@ -67,6 +68,7 @@ import java.util.concurrent.atomic.AtomicReference;
  * proper protocol message instead of being dropped silently at the socket level.
  */
 public class JieqiLinkPlugin extends CordovaPlugin {
+    private static final String TAG = "JieQiLink";
     private static final int DEFAULT_TCP_PORT = 44721;
     private static final int DISCOVERY_PORT = 44722;
     private static final String SERVICE_NAME = "JieQi";
@@ -78,6 +80,14 @@ public class JieqiLinkPlugin extends CordovaPlugin {
     private static final int DISCOVERY_PROBE_MS = 1500;
     /** Per-attempt RFCOMM connect deadline: the platform API has no timeout of its own. */
     private static final int BT_CONNECT_TIMEOUT_MS = 8000;
+    /**
+     * Host listen attempts. `listenUsingRfcommWithServiceRecord` surfaces transient stack errors as
+     * `IOException("Error: <errno>")` (typically -1) when Bluetooth was just switched on, the
+     * previous room socket is still being torn down, or the radio is momentarily busy. Retrying with
+     * a short backoff lets the room come up instead of failing straight to the lobby error.
+     */
+    private static final int BT_LISTEN_ATTEMPTS = 6;
+    private static final long[] BT_LISTEN_BACKOFF_MS = { 250, 400, 700, 1100, 1500 };
 
     private CallbackContext watchContext;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -721,11 +731,43 @@ public class JieqiLinkPlugin extends CordovaPlugin {
         workers.execute(new Runnable() {
             @Override
             public void run() {
-                BluetoothServerSocket server;
-                try {
-                    server = adapter.listenUsingRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID);
-                } catch (Exception e) {
-                    callbackContext.error(errorJson("E_BT_HOST", String.valueOf(e.getMessage())));
+                BluetoothServerSocket server = null;
+                String lastError = "listen failed";
+                for (int attempt = 0; attempt < BT_LISTEN_ATTEMPTS && server == null; attempt++) {
+                    if (generation != btGeneration) return; // the room was cancelled
+                    try {
+                        if (!adapter.isEnabled()) {
+                            callbackContext.error(errorJson("E_BT_OFF", "Bluetooth was turned off"));
+                            return;
+                        }
+                        // Even attempts use the authenticated socket; odd ones the insecure variant.
+                        // Some ROMs refuse one of them while the other binds fine, and the guest side
+                        // already retries both connect variants plus an SDP-free RFCOMM fallback.
+                        server = (attempt % 2 == 0)
+                                ? adapter.listenUsingRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID)
+                                : adapter.listenUsingInsecureRfcommWithServiceRecord(
+                                        SERVICE_NAME, SERVICE_UUID);
+                    } catch (SecurityException se) {
+                        callbackContext.error(errorJson("E_BT_PERM",
+                                "listenUsingRfcommWithServiceRecord: " + safeMessage(se)));
+                        return;
+                    } catch (Exception e) {
+                        lastError = e.getClass().getSimpleName() + ": " + safeMessage(e);
+                        Log.w(TAG, "startBtHost listen attempt " + (attempt + 1) + "/"
+                                + BT_LISTEN_ATTEMPTS + " failed: " + lastError);
+                        if (attempt + 1 >= BT_LISTEN_ATTEMPTS) break;
+                        try {
+                            Thread.sleep(
+                                    BT_LISTEN_BACKOFF_MS[Math.min(attempt, BT_LISTEN_BACKOFF_MS.length - 1)]);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                }
+                if (server == null) {
+                    if (generation != btGeneration) return;
+                    callbackContext.error(errorJson("E_BT_HOST", lastError));
                     return;
                 }
                 synchronized (JieqiLinkPlugin.this) {
@@ -773,6 +815,13 @@ public class JieqiLinkPlugin extends CordovaPlugin {
                 isClosedQuietly(server);
             }
         });
+    }
+
+    private static String safeMessage(Throwable error) {
+        String message = error.getMessage();
+        return message == null || message.isEmpty()
+                ? error.getClass().getSimpleName()
+                : message;
     }
 
     private void joinBt(final JSONObject options, final CallbackContext callbackContext) {

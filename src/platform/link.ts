@@ -125,8 +125,12 @@ export function describeLinkError(error: unknown): string {
       return '此设备不支持蓝牙（模拟器通常没有蓝牙适配器）。';
     case 'E_BT_NOT_PAIRED':
       return '这台设备还没有和对方配对：请先到系统蓝牙设置里配对两台手机，再回来刷新设备。';
-    case 'E_BT_HOST':
-      return '蓝牙房间监听失败：请关闭重开蓝牙后再试，或改用局域网联机。';
+    case 'E_BT_HOST': {
+      // Keep the native detail (e.g. `IOException: Error: -1`) visible: it is the only clue for
+      // diagnosing ROM-specific stack refusals from a user screenshot.
+      const detail = error.message && error.message !== code ? `（${error.message}）` : '';
+      return `蓝牙房间监听失败${detail}：请确认蓝牙已开启、已允许“附近设备”权限，重开蓝牙后再试，或改用局域网联机。`;
+    }
     case 'E_BIND':
       return '无法创建房间：端口被占用，请关闭后再试。';
     case 'E_CONNECT':

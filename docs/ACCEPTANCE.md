@@ -1522,3 +1522,60 @@ EXPECT_CERT_SHA256=76293735d6c5f81ff2a77eb40c8ca97d7f386dd597442d5c5ad3eb4adb064
   1.10.2 真机验证（安全套接字握手失败 / SDP 缓存问题是真机「连不上」的已知高发原因）。
 - 发热优化未做真机温度量化；30fps 上限只作用于 Android 原生构建，Web 开发构建保持 60fps。
 - 本轮未重跑 `test:ui` / `test:ui:online`（渲染配置改动仅影响原生构建，Web 冒烟路径不变）。
+
+## 20. 1.11.1 — 真机反馈：蓝牙建房监听加固（2026-12-31）
+
+### 20.1 背景
+
+1.11.0 发布后群聊真机反馈：手机蓝牙「创建房间」报「蓝牙房间监听失败：请关闭蓝牙后再试，或者改用
+局域网联机」。该提示由 `E_BT_HOST` 产生，源头是原生插件 `startBtHost` 调用
+`listenUsingRfcommWithServiceRecord` 抛出的异常（Android 13+ 为 `IOException("Error: <errno>")`，
+常见于蓝牙刚开启、上一间房刚关闭或协议栈瞬时拒绝）。原实现一次失败就直接报错，且不保留底层
+异常信息。
+
+### 20.2 改动
+
+- `cordova-plugins/jieqi-link/src/android/com/jieqi/link/JieqiLinkPlugin.java`：
+  - `startBtHost` 监听改为最多 6 次尝试，间隔 250 / 400 / 700 / 1100 / 1500 ms 退避；偶数次用
+    安全 RFCOMM、奇数次用不安全 RFCOMM（客机端本就依次尝试两种连接方式）。
+  - `SecurityException` 归类为 `E_BT_PERM`，尝试过程中蓝牙被关闭返回 `E_BT_OFF`；全部失败时
+    `E_BT_HOST` 消息为 `异常类: 消息`（如 `IOException: Error: -1`），并以 tag `JieQiLink` 写 logcat。
+  - 取消房间仍由 `btGeneration` 立即中止重试与监听循环。
+- `src/platform/link.ts`：`E_BT_HOST` 提示带上底层错误详情（括号内），并说明需开启蓝牙、允许
+  「附近设备」权限。
+- `src/scenes/OnlineLobbyScene.ts`：蓝牙建房失败后刷新蓝牙状态；错误文案 `maxLines` 3 → 4。
+- `test/link-error.test.ts`：新增 4 条 `describeLinkError` 蓝牙错误码测试。
+- 版本 1.11.1 / versionCode 34；`package.json`、`cordova/config.xml`、`test/app-version.test.ts`、
+  `README.md`、`CHANGELOG.md` 同步。
+
+### 20.3 检查
+
+| 检查 | 结果 |
+| --- | --- |
+| `pnpm run typecheck` | 通过，0 错误 |
+| `pnpm test` | **20 文件 / 234 条全部通过** |
+| 插件 Java 编译 | `./gradlew :app:compileReleaseJavaWithJavac` 通过（仅过时 API 提示） |
+| `pnpm run build` | 通过；`dist/assets/index-BbJ2uoCD.js` 1,864,552 B |
+| `./build-android-release.sh` | 成功，生成并签名 `release/jieqi-1.11.1-release.apk` |
+| `verify-release.sh --expect-version 1.11.1 --expect-code 34` | **PASS** |
+| `pnpm test:ui:online` | **PASS**，26 项检查，双页面无控制台错误 |
+
+### 20.4 签名 APK（1.11.1 / versionCode 34）
+
+| 项目 | 结果 |
+| --- | --- |
+| 文件 | `release/jieqi-1.11.1-release.apk` — 18,277,519 B（17.43 MB） |
+| SHA-256 | `45d7fb4d259f56e3957e2bcd50e6f0a9ff59c12ac04854b0649f6dcba1a52373` |
+| badging | versionName **1.11.1** / versionCode **34** / package `com.jieqi.game` |
+| 签名 | V2 有效，1 个签名者；证书 SHA-256 `76293735d6c5f81ff2a77eb40c8ca97d7f386dd597442d5c5ad3eb4adb064fa9`（与 1.11.0 相同，可直接覆盖安装） |
+| 权限 | `INTERNET`、`ACCESS_NETWORK_STATE`、`BLUETOOTH`（maxSdk 30）、`BLUETOOTH_CONNECT`、`BLUETOOTH_ADVERTISE`；无 `BLUETOOTH_SCAN` |
+| 原生插件 | `com/jieqi/link/JieqiLinkPlugin` 已编译进 APK，含 `listenUsingInsecureRfcommWithServiceRecord` 兜底与重试日志串 |
+| 包内 web | `assets/www` 31 项；`index.html` 3,530 B；`assets/www/assets/index-BbJ2uoCD.js` 1,864,552 B；新提示文案与版本串 `1.11.1` 均命中 |
+| 结论 | `verify-release.sh` **PASS** |
+
+### 20.5 边界
+
+- 本机无第二台真机，蓝牙 RFCOMM 重试与兜底逻辑只经过编译与静态检查（APK 内已确认包含相关
+  符号和文案），仍需群友用 1.11.1 真机复测；若仍失败，大厅提示括号内会显示底层 `IOException: Error: N`
+  错误码，便于继续定位。
+- Web 端行为不变（仍为开发模式 BroadcastChannel 联机）；蓝牙相关改动只影响 Android 原生构建。

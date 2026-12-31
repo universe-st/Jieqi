@@ -4,6 +4,20 @@
 1.10.1 起改用新签名证书（SHA-256 `76293735…4fa9`），新旧 APK 签名不兼容。
 详细验收读数见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。
 
+## [1.11.1] — 2026-12-31（真机反馈：蓝牙建房监听加固 + 底层错误码透出）
+
+- **蓝牙房主监听加固**（`JieqiLinkPlugin.java`）：群友反馈手机蓝牙创建房间报「蓝牙房间监听失败」。
+  `listenUsingRfcommWithServiceRecord` 在蓝牙刚开启、上一间房刚关闭或协议栈瞬时繁忙时会把底层 errno
+  以 `IOException("Error: -1")` 抛出；现在最多尝试 6 次（250 / 400 / 700 / 1100 / 1500 ms 退避），
+  偶数次用安全 RFCOMM、奇数次用不安全 RFCOMM（部分 ROM 只拒绝其中一种），取消房间仍由 `btGeneration`
+  立即中止。`SecurityException` 单独归类为 `E_BT_PERM`，蓝牙被中途关闭返回 `E_BT_OFF`；仍失败时把
+  `异常类: errno`（如 `IOException: Error: -1`）作为 `E_BT_HOST` 的消息带回并写 logcat（tag `JieQiLink`）。
+- **大厅提示**（`src/platform/link.ts`、`src/scenes/OnlineLobbyScene.ts`）：`E_BT_HOST` 提示附带底层
+  错误信息，例如「蓝牙房间监听失败（IOException: Error: -1）：请确认蓝牙已开启、已允许“附近设备”权限，
+  重开蓝牙后再试，或改用局域网联机。」；建房失败后刷新蓝牙状态，错误文案上限放宽到 4 行。
+- **测试**：新增 `test/link-error.test.ts`（4 条）覆盖 `describeLinkError` 的蓝牙错误码映射。
+- **版本**：1.11.1 / versionCode 34；与 1.11.0 同签名证书（`76293735…4fa9`），可直接覆盖安装。
+
 ## [1.11.0] — 2026-12-31（AI 升级：标准玩法接入 PikaJieQi WASM；许可改为 GPL-3.0-or-later）
 
 - **标准玩法 AI 换用 PikaJieQi**：把 Pikafish `jieqi_old` 分支（brianhliou 的 WASM 补丁 + 本项目单线程

@@ -419,6 +419,8 @@ export class OnlineLobbyScene extends Phaser.Scene {
       if (this.alive) {
         this.error.value = describeLinkError(error);
         this.status.value = '';
+        // Bluetooth may have been switched off / revoked while the room was being created.
+        if (this.link.value === 'bluetooth') void this.refreshBtStatus();
       }
     } finally {
       if (this.alive) this.busy.value = false;
@@ -801,7 +803,7 @@ export class OnlineLobbyScene extends Phaser.Scene {
             align: 'center',
             width: 'fill',
             wrap: true,
-            maxLines: 3,
+            maxLines: 4,
             visible: () => this.error.value.length > 0,
             name: 'lobbyError',
           });
