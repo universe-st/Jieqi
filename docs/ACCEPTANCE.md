@@ -1468,3 +1468,57 @@ EXPECT_CERT_SHA256=76293735d6c5f81ff2a77eb40c8ca97d7f386dd597442d5c5ad3eb4adb064
 - 校验时发现 `scripts/verify-release.sh` 的 `EXPECT_CERT_SHA256` 比对使用 Bash 4 的 `${digest,,}`，
   macOS 自带 Bash 3.2 报 `bad substitution`；改为 `tr '[:upper:]' '[:lower:]'` 后复跑通过。
 - 本轮未改业务代码，仅版本元数据/文档/校验脚本/签名；未重跑 UI 冒烟，沿用 1.10.0 验收记录。
+
+## 19. 1.10.2 — 真机反馈：蓝牙联机加固与发热优化（2026-12-31）
+
+### 19.1 背景
+
+1.10.1 发布后群聊真机反馈：局域网联机可用（一部手机断网开热点、另一部连接热点也能局域网联机），
+蓝牙联机连不上，联机对局后手机偏烫。此前 1.10.0/1.10.1 的蓝牙仅验证过编译、权限与门控，未在两台
+真机之间完成 RFCOMM 对局。
+
+### 19.2 改动
+
+- **蓝牙 RFCOMM 加固**（`cordova-plugins/jieqi-link/src/android/com/jieqi/link/JieqiLinkPlugin.java`）：
+  - 客机 `joinBt` 三级回退：安全 RFCOMM + SDP → 不安全 RFCOMM + SDP → 反射 `createRfcommSocket(1)`；
+    每次尝试由 `connectWithTimeout` 限制 8 秒（超时关闭 socket 后进入下一级）。
+  - 连接前检查 `getBondState() == BOND_BONDED`，未配对返回 `E_BT_NOT_PAIRED`；`describeLinkError`
+    新增 `E_BT_NOT_PAIRED` / `E_BT_HOST` 的中文提示。
+  - 房主 `startBtHost`：`accept()` 偶发异常不再关闭监听套接字（原 `isClosedQuietly` 会顺手关闭并静默退出）；
+    监听循环用 `btGeneration` 与 `btListening` 标记，取消/重启房间时旧循环干净退出。
+  - 大厅：蓝牙连接失败后刷新已配对设备；Android 回到前台且停在蓝牙加入页时自动刷新已配对列表。
+- **发热优化**（`src/main.ts`）：Android 原生构建（能检测到原生 link 插件时）给 Phaser 设
+  `fps: { target: 30, limit: 30 }`；`render.preserveDrawingBuffer` 改为仅 `import.meta.env.DEV` 为真
+  （生产构建关闭，避免每帧保留/拷贝 WebGL 后台缓冲）。Web 开发/冒烟环境不变（60fps、保留缓冲）。
+- 版本 1.10.2 / versionCode 32；`CHANGELOG.md` / `README.md` / `test/app-version.test.ts` 同步更新。
+
+### 19.3 检查
+
+| 检查 | 结果 |
+| --- | --- |
+| `pnpm run typecheck` | 通过，0 错误 |
+| `pnpm test` | **18 文件 / 224 条全部通过** |
+| `pnpm run build` | 通过；`dist/assets/index-DFSPWqvg.js` 1,859.12 kB（gzip 503.99 kB） |
+| 插件 Java 编译 | `./gradlew :app:compileReleaseJavaWithJavac` 通过（仅过时 API 提示） |
+| `./build-android-release.sh` | 成功，生成并签名 `release/jieqi-1.10.2-release.apk` |
+| `verify-release.sh --expect-version 1.10.2 --expect-code 32` | **PASS** |
+
+### 19.4 签名 APK（1.10.2 / versionCode 32）
+
+| 项目 | 结果 |
+| --- | --- |
+| 文件 | `release/jieqi-1.10.2-release.apk` — 18,070,127 B（17.23 MB） |
+| SHA-256 | `a466ce03c26cfa15eb795926edb077dec9f16a3194e9fcdf80fdfa09df0bb171` |
+| badging | versionName **1.10.2** / versionCode **32** / package `com.jieqi.game` |
+| 签名 | V2 有效，1 个签名者；证书 SHA-256 `76293735d6c5f81ff2a77eb40c8ca97d7f386dd597442d5c5ad3eb4adb064fa9`（与 1.10.1 相同，可直接覆盖安装） |
+| 权限 | `INTERNET`、`ACCESS_NETWORK_STATE`、`BLUETOOTH`（maxSdk 30）、`BLUETOOTH_CONNECT`、`BLUETOOTH_ADVERTISE`；无 `BLUETOOTH_SCAN` |
+| 原生插件 | `com/jieqi/link/JieqiLinkPlugin` 已编译进 APK（含本轮加固） |
+| 包内 web | `assets/www` 25 项；`index.html` 3,530 B；`assets/www/assets/index-DPQyOSX8.js` 1,859,126 B；版本串 `1.10.2` 与联机文案全部命中 |
+| 结论 | `verify-release.sh` **PASS** |
+
+### 19.5 边界
+
+- 本轮没有第二台真机可做 RFCOMM 复测：三级回退与未配对提示已编译进包，但真实蓝牙对局仍需群友用
+  1.10.2 真机验证（安全套接字握手失败 / SDP 缓存问题是真机「连不上」的已知高发原因）。
+- 发热优化未做真机温度量化；30fps 上限只作用于 Android 原生构建，Web 开发构建保持 60fps。
+- 本轮未重跑 `test:ui` / `test:ui:online`（渲染配置改动仅影响原生构建，Web 冒烟路径不变）。

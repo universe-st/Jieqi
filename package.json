@@ -1,7 +1,7 @@
 {
   "name": "jieqi",
-  "version": "1.10.1",
-  "androidVersionCode": 31,
+  "version": "1.10.2",
+  "androidVersionCode": 32,
   "private": true,
   "type": "module",
   "description": "揭棋 (Jieqi) — a Chinese-chess variant with hidden pieces, played against an AI. Phaser 4 + phaser-mvvm, shipped to Android through Cordova.",

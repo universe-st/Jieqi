@@ -28,6 +28,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Method;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
@@ -51,6 +52,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * JieQi's local-network transport: TCP + UDP discovery on Wi-Fi, and Bluetooth Classic RFCOMM for
@@ -74,6 +76,8 @@ public class JieqiLinkPlugin extends CordovaPlugin {
     private static final int REQ_ENABLE_BT = 4202;
     private static final int REQ_DISCOVERABLE = 4203;
     private static final int DISCOVERY_PROBE_MS = 1500;
+    /** Per-attempt RFCOMM connect deadline: the platform API has no timeout of its own. */
+    private static final int BT_CONNECT_TIMEOUT_MS = 8000;
 
     private CallbackContext watchContext;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -84,6 +88,10 @@ public class JieqiLinkPlugin extends CordovaPlugin {
     private volatile ServerSocket lanServer;
     private volatile DatagramSocket discoveryResponder;
     private volatile BluetoothServerSocket btServer;
+    /** True while the current BluetoothServerSocket should keep accepting guests. */
+    private volatile boolean btListening = false;
+    /** Bumped by every stop, so an accept loop that was replaced or cancelled exits on its own. */
+    private volatile int btGeneration = 0;
     private volatile int lanPort = DEFAULT_TCP_PORT;
     private volatile String roomMode = "standard";
 
@@ -709,25 +717,60 @@ public class JieqiLinkPlugin extends CordovaPlugin {
             return;
         }
         stopBluetoothServer();
+        final int generation = btGeneration;
         workers.execute(new Runnable() {
             @Override
             public void run() {
+                BluetoothServerSocket server;
                 try {
-                    BluetoothServerSocket server = adapter.listenUsingRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID);
-                    btServer = server;
-                    callbackContext.success();
-                    while (true) {
-                        BluetoothSocket socket = server.accept();
-                        registerConnection("peer", socket.getInputStream(), socket.getOutputStream(), socket, true);
-                    }
-                } catch (IOException e) {
-                    BluetoothServerSocket current = btServer;
-                    if (current != null && !isClosedQuietly(current)) {
-                        callbackContext.error(errorJson("E_BT_HOST", String.valueOf(e.getMessage())));
-                    }
+                    server = adapter.listenUsingRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID);
                 } catch (Exception e) {
                     callbackContext.error(errorJson("E_BT_HOST", String.valueOf(e.getMessage())));
+                    return;
                 }
+                synchronized (JieqiLinkPlugin.this) {
+                    if (generation != btGeneration) {
+                        // The room was cancelled while the socket was being created.
+                        isClosedQuietly(server);
+                        return;
+                    }
+                    btServer = server;
+                    btListening = true;
+                }
+                callbackContext.success();
+                while (btListening && generation == btGeneration) {
+                    BluetoothSocket socket;
+                    try {
+                        socket = server.accept();
+                    } catch (Exception e) {
+                        if (!btListening || generation != btGeneration) break;
+                        // A single failed accept (transient radio error, aborted handshake) must not
+                        // tear down the SDP record: the room is still waiting for another guest.
+                        try {
+                            Thread.sleep(150);
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                        continue;
+                    }
+                    if (socket == null) continue;
+                    try {
+                        registerConnection("peer", socket.getInputStream(), socket.getOutputStream(), socket, true);
+                    } catch (Exception e) {
+                        try {
+                            socket.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+                synchronized (JieqiLinkPlugin.this) {
+                    if (btServer == server) {
+                        btServer = null;
+                        btListening = false;
+                    }
+                }
+                isClosedQuietly(server);
             }
         });
     }
@@ -754,23 +797,106 @@ public class JieqiLinkPlugin extends CordovaPlugin {
         workers.execute(new Runnable() {
             @Override
             public void run() {
+                BluetoothDevice device;
+                try {
+                    device = adapter.getRemoteDevice(address);
+                } catch (Exception e) {
+                    callbackContext.error(errorJson("E_BAD_INPUT", "invalid device address"));
+                    return;
+                }
+                try {
+                    if (device.getBondState() != BluetoothDevice.BOND_BONDED) {
+                        callbackContext.error(errorJson("E_BT_NOT_PAIRED",
+                                "device is not paired — pair it in system Bluetooth settings first"));
+                        return;
+                    }
+                } catch (SecurityException se) {
+                    callbackContext.error(errorJson("E_BT_PERM", "BLUETOOTH_CONNECT was not granted"));
+                    return;
+                }
+                String lastError = "connect failed";
+                // Attempt 1: secure RFCOMM + SDP (the standard path). Attempt 2: insecure RFCOMM +
+                // SDP, for ROMs that reject the authenticated variant between two bonded phones.
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    BluetoothSocket socket = null;
+                    try {
+                        try {
+                            adapter.cancelDiscovery();
+                        } catch (SecurityException ignored) {
+                        }
+                        socket = attempt == 0
+                                ? device.createRfcommSocketToServiceRecord(SERVICE_UUID)
+                                : device.createInsecureRfcommSocketToServiceRecord(SERVICE_UUID);
+                        connectWithTimeout(socket, BT_CONNECT_TIMEOUT_MS);
+                        registerClientConnection(socket.getInputStream(), socket.getOutputStream(), socket);
+                        callbackContext.success();
+                        return;
+                    } catch (Exception e) {
+                        lastError = String.valueOf(e.getMessage());
+                        try {
+                            if (socket != null) socket.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                }
+                // Attempt 3: some phones fail the SDP lookup outright ("read failed, socket might
+                // closed or timeout"). RFCOMM channel 1 is the legacy fallback those ROMs need.
                 BluetoothSocket socket = null;
                 try {
-                    BluetoothDevice device = adapter.getRemoteDevice(address);
-                    adapter.cancelDiscovery();
-                    socket = device.createRfcommSocketToServiceRecord(SERVICE_UUID);
-                    socket.connect();
+                    Method create = device.getClass().getMethod("createRfcommSocket", int.class);
+                    socket = (BluetoothSocket) create.invoke(device, 1);
+                    connectWithTimeout(socket, BT_CONNECT_TIMEOUT_MS);
                     registerClientConnection(socket.getInputStream(), socket.getOutputStream(), socket);
                     callbackContext.success();
                 } catch (Exception e) {
+                    lastError = String.valueOf(e.getMessage());
                     try {
                         if (socket != null) socket.close();
                     } catch (IOException ignored) {
                     }
-                    callbackContext.error(errorJson("E_CONNECT", String.valueOf(e.getMessage())));
+                    callbackContext.error(errorJson("E_CONNECT", lastError));
                 }
             }
         });
+    }
+
+    /**
+     * Runs {@link BluetoothSocket#connect()} on a helper thread with a deadline. The platform API has
+     * no connect timeout and can otherwise block the worker (and the lobby button) for a long time;
+     * on timeout the socket is closed so the caller can move on to the next fallback.
+     */
+    private static void connectWithTimeout(final BluetoothSocket socket, int timeoutMs) throws IOException {
+        final AtomicReference<Exception> failure = new AtomicReference<Exception>();
+        Thread starter = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    socket.connect();
+                } catch (Exception e) {
+                    failure.set(e);
+                }
+            }
+        }, "jieqi-bt-connect");
+        starter.setDaemon(true);
+        starter.start();
+        try {
+            starter.join(timeoutMs);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new IOException("interrupted while connecting");
+        }
+        if (starter.isAlive()) {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+            throw new IOException("connect timeout");
+        }
+        Exception e = failure.get();
+        if (e != null) {
+            if (e instanceof IOException) throw (IOException) e;
+            throw new IOException(String.valueOf(e.getMessage()));
+        }
     }
 
     private static boolean isClosedQuietly(BluetoothServerSocket socket) {
@@ -801,8 +927,13 @@ public class JieqiLinkPlugin extends CordovaPlugin {
     }
 
     private void stopBluetoothServer() {
-        BluetoothServerSocket server = btServer;
-        btServer = null;
+        BluetoothServerSocket server;
+        synchronized (this) {
+            btListening = false;
+            btGeneration++;
+            server = btServer;
+            btServer = null;
+        }
         if (server != null) {
             try {
                 server.close();

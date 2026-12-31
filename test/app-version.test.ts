@@ -10,8 +10,8 @@ describe('release metadata', () => {
     const pkg = JSON.parse(read('package.json')) as { version: string; androidVersionCode: number };
     const config = read('cordova/config.xml');
     expect(APP_VERSION).toBe(pkg.version);
-    expect(APP_VERSION).toBe('1.10.1');
-    expect(pkg.androidVersionCode).toBe(31);
+    expect(APP_VERSION).toBe('1.10.2');
+    expect(pkg.androidVersionCode).toBe(32);
     expect(config).toContain(`version="${pkg.version}" android-versionCode="${pkg.androidVersionCode}"`);
   });
 

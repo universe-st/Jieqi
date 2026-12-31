@@ -100,7 +100,7 @@ cordova-plugins/jieqi-link   本地 Cordova 插件：TCP/UDP + 蓝牙 RFCOMM（J
 | `pnpm test:ui:online` | 双页面联机冒烟：大厅建房 / 发现 / 接受、走子、认输、终局校验、再来一局换色、中途退出（截图默认在 `/tmp/jieqi-online-smoke`；`UI_URL=…` 可复用已启动的 dev server） |
 | `pnpm selfplay -- --difficulty hard --opponent normal --games 2 --plies 140 --seed 1001` | 双档自对弈 / 耗时与节点基准 |
 | `pnpm run build` | Vite 生产构建到 `dist/` |
-| `./scripts/verify-release.sh release/jieqi-1.10.1-release.apk --expect-version 1.10.1 --expect-code 31` | 校验 APK badging、权限、原生联机插件、签名与包内版本 |
+| `./scripts/verify-release.sh release/jieqi-1.10.2-release.apk --expect-version 1.10.2 --expect-code 32` | 校验 APK badging、权限、原生联机插件、签名与包内版本 |
 
 ## Android 打包
 
@@ -110,7 +110,7 @@ cordova-plugins/jieqi-link   本地 Cordova 插件：TCP/UDP + 蓝牙 RFCOMM（J
 ./build-android-release.sh --debug    # 未签名 debug APK
 ```
 
-> **versionCode 跟着 package.json 走**：当前由 `"androidVersionCode": 31` 决定；每次发布同时提升
+> **versionCode 跟着 package.json 走**：当前由 `"androidVersionCode": 32` 决定；每次发布同时提升
 > `version` 与 `androidVersionCode`。重打旧版时用 `JIEQI_VERSION_NAME=1.7.1 JIEQI_VERSION_CODE=27 ./build-android-release.sh --skip-web`。
 > 构建脚本以 `pnpm install --frozen-lockfile` 安装依赖，不会在出包途中改写锁文件。
 >

@@ -556,6 +556,8 @@ export class OnlineLobbyScene extends Phaser.Scene {
         this.error.value = describeLinkError(error);
         this.status.value = '';
         this.busy.value = false;
+        // The player may have just paired the other phone in system settings; pick it up.
+        void this.refreshBtStatus();
       }
     }
   }
@@ -648,7 +650,12 @@ export class OnlineLobbyScene extends Phaser.Scene {
     this.detachBridge = installNativeBridge({
       onBack: () => this.handleBack(),
       onPause: () => this.audio.pause(),
-      onResume: () => this.audio.resume(),
+      onResume: () => {
+        this.audio.resume();
+        if (this.link.value === 'bluetooth' && this.step.value === 'joinBt') {
+          void this.refreshBtStatus();
+        }
+      },
     });
   }
 
@@ -1311,4 +1318,3 @@ export class OnlineLobbyScene extends Phaser.Scene {
     );
   }
 }
-

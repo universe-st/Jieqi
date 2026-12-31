@@ -29,6 +29,7 @@ import { loadingPage } from './ui/loading';
 import { C, DESIGN_HEIGHT, DESIGN_WIDTH } from './ui/palette';
 import { RENDER_SCALE } from './ui/render-scale';
 import { JIEQI_THEME } from './ui/theme';
+import { isNativeLinkAvailable } from './platform/link';
 
 const page = loadingPage();
 
@@ -56,10 +57,17 @@ async function boot(): Promise<void> {
     focus: { ring: false },
   });
 
+  // The Android WebView repaints the full canvas (450×900 × device pixel ratio) every animation
+  // frame, and the board is mostly static. Cap the native build to 30 fps and stop preserving the
+  // WebGL drawing buffer in release: preserveDrawingBuffer forces the GPU to keep and copy the back
+  // buffer every frame, which runs phones noticeably hot during long games. Dev keeps 60 fps and
+  // the preserved buffer for automated canvas screenshots.
+  const native = isNativeLinkAvailable();
   const game = new Phaser.Game({
     type: Phaser.AUTO,
     parent: 'game',
     backgroundColor: C.backdrop,
+    ...(native ? { fps: { target: 30, limit: 30 } } : {}),
     scale: {
       // A fixed design resolution scaled to fit. The board and the HUD are then pixel-identical on every
       // phone, which is what a board game wants — a reflowing chessboard is a worse chessboard.
@@ -77,8 +85,8 @@ async function boot(): Promise<void> {
     },
     render: {
       antialias: true,
-      // Keeps the drawing buffer around, so an automated screenshot of the WebGL canvas is never blank.
-      preserveDrawingBuffer: true,
+      // Only the dev build needs this for automated canvas screenshots.
+      preserveDrawingBuffer: import.meta.env.DEV,
     },
     // The framework's DOM input bridge and accessibility mirror need a container to attach to.
     dom: { createContainer: true },
