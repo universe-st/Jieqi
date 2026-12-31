@@ -31,7 +31,7 @@ import {
   render,
 } from '@phaser-mvvm/widgets/compose';
 
-import { DIFFICULTY, analyse, chooseMoveAsync, type Difficulty, type ScoredMove } from '../ai';
+import { DIFFICULTY, chooseMoveGame, type Difficulty, type ScoredMove } from '../ai';
 import { audioDirector, type AudioDirector } from '../audio/AudioDirector';
 import { haptics } from '../audio/haptics';
 import type { Board } from '../core/board';
@@ -2325,7 +2325,7 @@ export class GameScene extends Phaser.Scene {
     this.vm.thinking.value = true;
     this.vm.thinkingProgress.value = 0;
     try {
-      const decision = await chooseMoveAsync(
+      const decision = await chooseMoveGame(
         this.jieqi,
         { difficulty: this.vm.difficulty.value, seed: randomSeed() ^ (this.aiNonce += 0x9e37) },
         (done, total) => {
@@ -2528,11 +2528,11 @@ export class GameScene extends Phaser.Scene {
     this.enter();
     try {
       this.vm.status.value = '正在计算提示…';
-      const candidates = analyse(this.jieqi, {
+      const decision = await chooseMoveGame(this.jieqi, {
         difficulty: 'normal',
         seed: randomSeed(),
-        nodeBudget: 90_000,
       });
+      const candidates: ScoredMove[] = decision?.candidates ?? [];
       // 迷雾: never suggest a move whose destination the player cannot see — the arrow, the selection
       // and the notation would all name the very square the mist is hiding.
       const best = this.fogMode
@@ -2868,7 +2868,7 @@ export class GameScene extends Phaser.Scene {
       await this.runAi();
       return true;
     }
-    const decision = await chooseMoveAsync(
+    const decision = await chooseMoveGame(
       this.jieqi,
       { difficulty, seed: randomSeed() ^ (this.aiNonce += 0x85eb) },
       () => undefined,

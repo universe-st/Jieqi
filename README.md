@@ -41,7 +41,7 @@
 ```bash
 pnpm install --frozen-lockfile
 pnpm dev                          # http://127.0.0.1:5180
-pnpm test                         # 224 项规则 / AI / 统计 / 托盘 / 复盘回放 / 联机协议单测
+pnpm test                         # 230 项规则 / AI / 统计 / 托盘 / 复盘回放 / 联机协议单测
 pnpm test:ui                      # 系统 Chrome 驱动，4 个视口的真实交互冒烟
 pnpm test:ui:online               # 双页面联机冒烟（开发模式 BroadcastChannel 传输）
 pnpm selfplay -- --difficulty hard --opponent normal --games 2 --plies 140 --seed 1001
@@ -52,8 +52,11 @@ pnpm selfplay -- --difficulty hard --opponent normal --games 2 --plies 140 --see
 
 - **三套完整玩法**：标准揭棋（R1–R13）、**混斗**（M1–M5）、**迷雾**（V1–V3、F1、F4–F6，含一骑讨）；
   禁止循环追棋、困毙判负、空步判和与吃子 / 送将提示全部在规则层可测
-- **信息集 AI 1.8**：阶段化评估（子力位置、王安全、车炮机动、兵形、协同与悬子、暗子错配）+ PVS /
-  迭代加深 / 静态搜索 / 将军延伸 + **两阶段 PIMC 精确细化**；简单 / 普通 / 困难三档，固定种子可复现
+- **AI 1.11**：**标准玩法**接入开源 **PikaJieQi**（Pikafish 揭棋分支）的 WebAssembly 引擎，在 Web Worker
+  里按「当前行棋方已知的信息池」构造 FEN 再搜索（看不到任何暗子真身）；简单 / 普通 / 困难三档分别
+  对应 深度 2 / 0.4 秒 / 1.2 秒搜索。**混斗 / 迷雾**继续使用自研信息集 AI（阶段化评估 + PVS / 迭代加深 /
+  静态搜索 / 将军延伸 + 两阶段 PIMC 精确细化）。标准玩法在 WASM 无法启动时自动回退到 PIMC。
+  来源与许可见 [public/pikajieqi/NOTICE.txt](public/pikajieqi/NOTICE.txt)。
 - **完整产品闭环**：首次「三步上手」引导、开始页直接选玩法、本地战绩与连胜、终局结算面板、
   终局翻开 + **逐步复盘回放**、再来一局、提示箭头、思考进度条、棋谱按回合高亮
 - **复盘回放 1.9**：结算面板 →「复盘回放」进入专属回放工作区；从开局到终局逐步回放，
@@ -136,7 +139,8 @@ cordova-plugins/jieqi-link   本地 Cordova 插件：TCP/UDP + 蓝牙 RFCOMM（J
   （来源见 `scripts/build-audio.sh`）。
 - **Android 已在 API 36 模拟器上完成安装 / 启动 / 渲染与权限检查**（见 1.8 验收记录）；尚未覆盖所有厂商
   真机与低端机型的帧率 / 触感差异，困难档在低端机可能少完成几个采样世界。
-- PIMC 为不完全信息下的近似策略：高方差暗子局面与时限波动已在 `docs/DESIGN.md` 与 1.8 验收记录中说明。
+- 标准玩法使用 PikaJieQi（GPL-3.0-or-later）WASM 引擎，混斗 / 迷雾仍用 PIMC；PIMC 为不完全信息下的
+  近似策略：高方差暗子局面与时限波动已在 `docs/DESIGN.md` 与 1.8 验收记录中说明。
 - **联机对战只覆盖 Android 真机 / 局域网与已配对蓝牙**：Web 生产构建没有任何联机传输（仅 Vite 开发模式
   提供 BroadcastChannel 供双页自测）；不支持局中重连、观战、聊天、和棋、悔棋与提示。
 - **联机信任边界**：房主是行棋与终局结果的唯一权威，客机在局中防不住房主故意给出错误的公开结果；
@@ -145,5 +149,13 @@ cordova-plugins/jieqi-link   本地 Cordova 插件：TCP/UDP + 蓝牙 RFCOMM（J
 
 ## 许可
 
-MIT（见 [LICENSE](LICENSE)）。`vendor/phaser-mvvm/` 是 [phaser-mvvm](https://github.com/universe-st/phaser-mvvm)
-（MIT, © universe-st）的源码副本，许可证一并带上。`phaser` 作为 peer dependency 从 npm 引入（MIT）。
+本项目（含 Web / Android 整包）以 **GPL-3.0-or-later** 许可提供，© 2026 universe-st，
+许可证全文见 [LICENSE](LICENSE)。
+
+**第三方组件**：
+- `public/pikajieqi/` 与 `vendor/pikajieqi/` 包含 **PikaJieQi**（Pikafish `jieqi_old` 分支 + brianhliou 的
+  WASM 补丁 + 本项目单线程适配），同为 **GPL-3.0-or-later**（见
+  [public/pikajieqi/COPYING.txt](public/pikajieqi/COPYING.txt) 与 [NOTICE.txt](public/pikajieqi/NOTICE.txt)）；
+  对应完整源码就在本仓库 `vendor/pikajieqi/src/` 与 `scripts/build-pikajieqi-wasm.sh`。
+- `vendor/phaser-mvvm/` 是 [phaser-mvvm](https://github.com/universe-st/phaser-mvvm)（MIT, © universe-st）
+  的源码副本，许可证一并带上；`phaser` 作为 peer dependency 从 npm 引入（MIT）。

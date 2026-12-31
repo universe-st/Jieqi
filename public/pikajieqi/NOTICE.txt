@@ -1,0 +1,30 @@
+PikaJieQi — 揭棋 AI 引擎（WebAssembly 构建）
+================================================
+
+本目录中的 pikajieqi.js / pikajieqi.wasm 是 PikaJieQi 的单线程 WebAssembly 构建：
+
+  * PikaJieQi（Pikafish 的 `jieqi_old` 分支）
+    Copyright (C) 2024-2026 the Pikafish developers and contributors
+    https://github.com/official-pikafish/Pikafish （分支 jieqi_old，基线提交 23b9466c981f0f3a1133f92de1a6f86406c4eccc）
+  * WASM 入口补丁、引擎修复与浏览器打包方式来自 brianhliou/pikafish-jieqi-wasm
+    （提交 e75cee3a3698794b4b6f5574a8774f0575bc0c21，分支 jieqi_old-mistboard）：
+    https://github.com/brianhliou/pikafish-jieqi-wasm
+    对应补丁文件：本目录 pikajieqi-source.patch
+
+许可证：GNU General Public License v3.0 or later（见本目录 COPYING.txt）。
+本构建按 GPL-3.0-or-later 分发；本项目整体亦以 GPL-3.0-or-later 许可提供（见仓库根目录 LICENSE）。
+
+本仓库对上游源码所做的修改（完整源码见仓库 `vendor/pikajieqi/src/`）：
+  1. 应用 brianhliou 的 pikajieqi-source.patch：新增 pikajieqi_initialize / pikajieqi_command
+     两个导出函数（main.cpp / uci.cpp / uci.h），并合入 misc.h 与 search.cpp 的两个引擎修复。
+  2. 单线程 WASM 适配（不依赖 pthread / SharedArrayBuffer，普通 Android WebView 即可加载）：
+     - src/thread_win32_osx.h：__EMSCRIPTEN__ 且未定义 USE_PTHREADS 时提供空的 NativeThread。
+     - src/thread.cpp：同一条件下的 Thread 构造/析构不启动线程，start_searching() 同步执行 search()。
+     - src/tt.cpp：TranspositionTable::clear() 在单线程构建里直接 memset，不创建 std::thread。
+
+重新构建：
+  source <emsdk>/emsdk_env.sh          # Emscripten 3.1.74（与 brianhliou 发布版一致）
+  ./scripts/build-pikajieqi-wasm.sh    # 输出到 public/pikajieqi/
+
+对应的完整源码可从本仓库获取（vendor/pikajieqi/src + pikajieqi-source.patch + build script），
+也可从上述上游仓库获取。

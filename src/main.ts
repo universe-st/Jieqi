@@ -18,6 +18,7 @@
 import Phaser from 'phaser';
 import { MVVMPlugin, setTheme } from '@phaser-mvvm/phaser';
 
+import { warmPika } from './ai';
 import { installBackdoor } from './debug/backdoor';
 import { BootScene } from './scenes/BootScene';
 import { DrawScene } from './scenes/DrawScene';
@@ -39,6 +40,10 @@ async function boot(): Promise<void> {
   await loadGameFont((fraction) => page.setFont(fraction));
 
   page.setPhase('正在载入音乐');
+
+  // Start loading the PikaJieQi WASM engine in its worker while the menus are up, so the first AI
+  // reply is not delayed by the download/initialisation.
+  warmPika();
 
   // Set before the first widget exists, so nothing is ever painted in the framework's default palette.
   setTheme(JIEQI_THEME);

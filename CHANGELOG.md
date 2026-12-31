@@ -4,6 +4,20 @@
 1.10.1 起改用新签名证书（SHA-256 `76293735…4fa9`），新旧 APK 签名不兼容。
 详细验收读数见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)。
 
+## [1.11.0] — 2026-12-31（AI 升级：标准玩法接入 PikaJieQi WASM；许可改为 GPL-3.0-or-later）
+
+- **标准玩法 AI 换用 PikaJieQi**：把 Pikafish `jieqi_old` 分支（brianhliou 的 WASM 补丁 + 本项目单线程
+  Emscripten 适配）编译为 WebAssembly，在 Web Worker 里运行；每次走子都由「行棋方当前已知的信息」
+  构造 FEN（暗子 X/x + 剩余未知子池，看不到任何暗子真身），因此 AI 不会偷看暗子。
+  简单 / 普通 / 困难三档：`go depth 2` / `go movetime 400` / `go movetime 1200`。
+  本机基准：PikaJieQi 100ms 对旧 PIMC 困难档 2-0（执红执黑各胜一局，67 手 / 16 手将死）。
+- **回退与兼容**：WASM 初始化或搜索失败时自动回退旧 PIMC 引擎；混斗 / 迷雾不支持 PikaJieQi，继续用
+  PIMC；提示（？）也走同一路由。无需跨源隔离（单线程构建，无 SharedArrayBuffer）。
+- **来源与许可**：引擎以 GPL-3.0-or-later 分发；`public/pikajieqi/` 带 COPYING/NOTICE/补丁，
+  完整源码与重建脚本在 `vendor/pikajieqi/` 与 `scripts/build-pikajieqi-wasm.sh`。项目整体协议同步改为
+  **GPL-3.0-or-later**（`LICENSE`、`package.json`、Cordova 插件清单与 README 已更新）。
+- **版本**：1.11.0 / versionCode 33；与 1.10.x 同一签名证书（`76293735…4fa9`），可直接覆盖安装。
+
 ## [1.10.2] — 2026-12-31（真机反馈：蓝牙联机加固与联机发热优化）
 
 - **蓝牙 RFCOMM 连接加固**（`JieqiLinkPlugin.java`）：

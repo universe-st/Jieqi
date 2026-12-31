@@ -16,3 +16,4 @@ export {
 } from './engine';
 export { MATE, Searcher, type SearchLimits, type SearcherStats } from './search';
 export { evaluate, evaluateFor } from './evaluate';
+export { chooseMoveGame, disposePika, pikaEnabled, resetPikaState, warmPika } from './opponent';
